@@ -51,7 +51,7 @@ impl Default for ProxySettings {
             proxies: Vec::new(),
             auto_detect: true,
             use_system: true,
-            hedge_delay_ms: 1500,
+            hedge_delay_ms: 400,
         }
     }
 }

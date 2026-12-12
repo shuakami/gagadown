@@ -514,7 +514,7 @@ impl Controller {
             }
             if self.last == 0.0 {
                 self.last = speed;
-                return cur;
+                return (cur * 2).min(self.cap);
             }
             if speed > self.last * 1.08 {
                 self.last = speed;
@@ -545,7 +545,9 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
     let mut workers = tokio::task::JoinSet::new();
     let mut next_wid: u32 = 0;
     let mut ctl = Controller { cap, slow_start: true, last: 0.0, best: 0.0, best_target: sh.target.load(Ordering::Relaxed), probing: None, windows: 0, throttles_seen: 0 };
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let mut last_fast = Instant::now();
+    let mut last_fast_rx = sh.received.load(Ordering::Relaxed);
     let mut last_sample = Instant::now();
     let mut last_received = sh.received.load(Ordering::Relaxed);
     let mut window_bytes = 0u64;
@@ -598,7 +600,18 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
             }
         }
 
-        // 1 s sampling: speed, history, segment speeds, straggler eviction.
+        // 250 ms fast speed update so UI shows live speed immediately on startup.
+        if last_fast.elapsed() >= Duration::from_millis(250) {
+            let fdt = last_fast.elapsed().as_secs_f64();
+            last_fast = Instant::now();
+            let rx = sh.received.load(Ordering::Relaxed);
+            let fast_inst = rx.saturating_sub(last_fast_rx) as f64 / fdt;
+            last_fast_rx = rx;
+            ewma = if ewma == 0.0 { fast_inst } else { ewma * 0.55 + fast_inst * 0.45 };
+            sh.speed.store(ewma.to_bits(), Ordering::Relaxed);
+        }
+
+        // 1 s sampling: history, segment speeds, straggler eviction.
         if last_sample.elapsed() >= Duration::from_secs(1) {
             let dt = last_sample.elapsed().as_secs_f64();
             last_sample = Instant::now();
@@ -606,8 +619,6 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
             let inst = (rx - last_received) as f64 / dt;
             last_received = rx;
             window_bytes += (inst * dt) as u64;
-            ewma = if ewma == 0.0 { inst } else { ewma * 0.6 + inst * 0.4 };
-            sh.speed.store(ewma.to_bits(), Ordering::Relaxed);
             {
                 let mut h = sh.history.lock();
                 if h.len() >= 120 {
@@ -688,8 +699,8 @@ fn evict_stragglers(ctx: &Ctx, dt: f64) {
     let median = speeds[speeds.len() / 2];
     for s in t.segs.iter_mut() {
         let age = s.claimed_at.map(|c| c.elapsed()).unwrap_or_default();
-        let stalled = s.speed < 1.0 && median > 64.0 * 1024.0 && age > Duration::from_secs(3);
-        if s.worker.is_some() && (stalled || (age > Duration::from_secs(6) && s.speed < median * 0.15 && s.left() > 4 * min_split)) {
+        let stalled = s.speed < 1.0 && median > 64.0 * 1024.0 && age > Duration::from_secs(2);
+        if s.worker.is_some() && (stalled || (age > Duration::from_secs(4) && s.speed < median * 0.20 && s.left() > 4 * min_split)) {
             s.abort = true;
         }
     }

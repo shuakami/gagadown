@@ -116,7 +116,12 @@ pub async fn probe(client: &reqwest::Client, spec: &RequestSpec, url: &str, ua: 
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let final_url = resp.url().to_string();
-    drop(resp);
+    // Drain the 1-byte 206 body so hyper returns the warm TCP+TLS socket to the pool.
+    if status == 206 {
+        let _ = resp.bytes().await;
+    } else {
+        drop(resp);
+    }
 
     let hs = |k| headers.get(k).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(|s| s.to_string());
     let mut info = ProbeInfo {

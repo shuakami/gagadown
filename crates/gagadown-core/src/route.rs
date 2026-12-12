@@ -269,7 +269,7 @@ impl RouteManager {
                             if next < routes.len() {
                                 pending.push(launch(routes[next].clone()));
                                 next += 1;
-                                deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+                                deadline = tokio::time::Instant::now() + Duration::from_millis(200);
                             }
                         }
                     }
@@ -277,7 +277,7 @@ impl RouteManager {
                 _ = tokio::time::sleep_until(deadline), if next < routes.len() => {
                     pending.push(launch(routes[next].clone()));
                     next += 1;
-                    deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+                    deadline = tokio::time::Instant::now() + Duration::from_millis(200);
                 }
             }
         }
