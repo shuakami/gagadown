@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub const PART_EXT: &str = "fdpart";
-const FLUSH_AT: usize = 1024 * 1024;
+const FLUSH_AT: usize = 4 * 1024 * 1024;
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 const STALL_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -629,10 +629,8 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
             }
         }
 
-        // 2 s control window.
-        // Throughput is sampled once per second. A 500ms control window
-        // alternates zero/partial samples and ramps up before data arrives.
-        let window = Duration::from_secs(2);
+        // 1 s control window during slow start for faster ramp-up, 2 s in steady state.
+        let window = if ctl.slow_start { Duration::from_secs(1) } else { Duration::from_secs(2) };
         if window_start.elapsed() >= window {
             let speed = window_bytes as f64 / window_start.elapsed().as_secs_f64();
             window_bytes = 0;
@@ -778,20 +776,58 @@ async fn worker(ctx: Arc<Ctx>, wid: u32) -> bool {
     }
 }
 
-async fn flush(ctx: &Ctx, idx: usize, buf: &mut Vec<u8>, off: &mut u64) -> DlResult<()> {
+async fn finish_pending(
+    ctx: &Ctx,
+    idx: usize,
+    pending: &mut Option<tokio::task::JoinHandle<DlResult<(Vec<u8>, u64)>>>,
+    spare: &mut Vec<u8>,
+) -> DlResult<()> {
+    if let Some(handle) = pending.take() {
+        let (mut back, n) = handle
+            .await
+            .map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))??;
+        back.clear();
+        *spare = back;
+        if let Some(t) = ctx.sh.table.lock().as_mut() {
+            t.commit(idx, n);
+        }
+    }
+    Ok(())
+}
+
+async fn flush_bg(
+    ctx: &Ctx,
+    idx: usize,
+    buf: &mut Vec<u8>,
+    spare: &mut Vec<u8>,
+    pending: &mut Option<tokio::task::JoinHandle<DlResult<(Vec<u8>, u64)>>>,
+    off: &mut u64,
+) -> DlResult<()> {
+    finish_pending(ctx, idx, pending, spare).await?;
     if buf.is_empty() {
         return Ok(());
     }
     let n = buf.len() as u64;
-    let data = std::mem::take(buf);
-    let mut back = write_at(&ctx.file, data, *off).await?;
-    back.clear();
-    *buf = back;
+    let write_off = *off;
     *off += n;
-    if let Some(t) = ctx.sh.table.lock().as_mut() {
-        t.commit(idx, n);
-    }
+    let data = std::mem::replace(buf, std::mem::take(spare));
+    let f = ctx.file.clone();
+    *pending = Some(tokio::task::spawn_blocking(move || {
+        write_all_at(&f, &data, write_off).map(|_| (data, n)).map_err(|e| DlError::from_io(&e))
+    }));
     Ok(())
+}
+
+async fn flush_all(
+    ctx: &Ctx,
+    idx: usize,
+    buf: &mut Vec<u8>,
+    spare: &mut Vec<u8>,
+    pending: &mut Option<tokio::task::JoinHandle<DlResult<(Vec<u8>, u64)>>>,
+    off: &mut u64,
+) -> DlResult<()> {
+    flush_bg(ctx, idx, buf, spare, pending, off).await?;
+    finish_pending(ctx, idx, pending, spare).await
 }
 
 async fn segment(ctx: &Ctx, idx: usize, wid: u32, buf: &mut Vec<u8>) -> DlResult<()> {
@@ -841,40 +877,45 @@ async fn segment(ctx: &Ctx, idx: usize, wid: u32, buf: &mut Vec<u8>) -> DlResult
     let mut stream = resp.bytes_stream();
     let mut off = start;
     let mut idle = Duration::ZERO;
+    let mut spare = Vec::with_capacity(FLUSH_AT + 256 * 1024);
+    let mut pending: Option<tokio::task::JoinHandle<DlResult<(Vec<u8>, u64)>>> = None;
+    let sleep = tokio::time::sleep(Duration::from_secs(1));
+    tokio::pin!(sleep);
     buf.clear();
     loop {
-        let next = tokio::select! {
-            n = tokio::time::timeout(Duration::from_secs(1), stream.next()) => n,
+        sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+        let chunk = tokio::select! {
+            biased;
             _ = sh.cancel.cancelled() => {
-                flush(ctx, idx, buf, &mut off).await?;
+                flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
                 return Err(DlError::cancelled());
             }
-        };
-        let chunk = match next {
-            Err(_) => {
+            next = stream.next() => match next {
+                None => {
+                    flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
+                    let complete = sh.table.lock().as_ref().map(|t| t.segs[idx].finished()).unwrap_or(false);
+                    return if complete || (req_end < end && off >= req_end) { Ok(()) } else { Err(DlError::new(ErrorKind::Network, tr("连接提前关闭"))) };
+                }
+                Some(Err(e)) => {
+                    flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
+                    return Err(DlError::from_reqwest(&e));
+                }
+                Some(Ok(b)) => b,
+            },
+            _ = &mut sleep => {
                 // No data this second: honour straggler eviction even on a dead socket.
                 idle += Duration::from_secs(1);
                 let abort = sh.table.lock().as_ref().map(|t| t.segs[idx].abort).unwrap_or(false);
                 if abort {
-                    flush(ctx, idx, buf, &mut off).await?;
+                    flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
                     return Ok(());
                 }
                 if idle >= STALL_TIMEOUT {
-                    flush(ctx, idx, buf, &mut off).await?;
+                    flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
                     return Err(DlError::new(ErrorKind::Timeout, tr("读取超时")));
                 }
                 continue;
             }
-            Ok(None) => {
-                flush(ctx, idx, buf, &mut off).await?;
-                let complete = sh.table.lock().as_ref().map(|t| t.segs[idx].finished()).unwrap_or(false);
-                return if complete || (req_end < end && off >= req_end) { Ok(()) } else { Err(DlError::new(ErrorKind::Network, tr("连接提前关闭"))) };
-            }
-            Ok(Some(Err(e))) => {
-                flush(ctx, idx, buf, &mut off).await?;
-                return Err(DlError::from_reqwest(&e));
-            }
-            Ok(Some(Ok(b))) => b,
         };
         idle = Duration::ZERO;
         ctx.inner.limiter.acquire(chunk.len()).await;
@@ -884,11 +925,12 @@ async fn segment(ctx: &Ctx, idx: usize, wid: u32, buf: &mut Vec<u8>) -> DlResult
         };
         sh.received.fetch_add(r.take as u64, Ordering::Relaxed);
         buf.extend_from_slice(&chunk[..r.take]);
-        if r.complete || r.abort || buf.len() >= FLUSH_AT {
-            flush(ctx, idx, buf, &mut off).await?;
-        }
         if r.complete || r.abort {
+            flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
             return Ok(());
+        }
+        if buf.len() >= FLUSH_AT {
+            flush_bg(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
         }
     }
 }
