@@ -8,7 +8,10 @@ RequestExecutionLevel user
 !endif
 !define APP "GaGaDown"
 !define EXE "GagaDown.exe"
-!define BIN "..\target\x86_64-pc-windows-gnu\release"
+!ifndef TARGET
+  !define TARGET "x86_64-pc-windows-msvc"
+!endif
+!define BIN "..\target\${TARGET}\release"
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\GagaDown"
 
 Name "${APP}"
@@ -54,6 +57,7 @@ Section "Install"
   !insertmacro StopApp
   SetOutPath "$INSTDIR"
   File "${BIN}\${EXE}"
+  File "..\crates\gagadown-app\LICENSE-GPUI"
   SetOutPath "$INSTDIR\extension"
   File /r "..\extension\*.*"
   SetOutPath "$INSTDIR"

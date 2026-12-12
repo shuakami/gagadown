@@ -31,6 +31,14 @@ pub fn trf(zh: &'static str, args: &[&dyn std::fmt::Display]) -> String {
 
 fn en(zh: &'static str) -> &'static str {
     match zh {
+        "开启" => "On",
+        "最小分段 (KB)" => "Minimum segment (KB)",
+        "限速 (KB/s)" => "Speed limit (KB/s)",
+        "直连等待 (ms)" => "Direct wait (ms)",
+        "多个代理地址用空格分隔" => "Separate proxy addresses with spaces",
+        "接管最小文件 (KB)" => "Minimum size (KB)",
+        "回收站保留 (天)" => "Trash retention (days)",
+        "孤儿文件自动清理 (天)" => "Orphan cleanup (days)",
         "粘贴下载链接（Dev 可输入任意文本预览）" => "Paste a download link (dev builds can preview with any text)",
         "粘贴下载链接或搜索" => "Paste a download link or search",
         "模拟下载 · {}.bin" => "Mock download · {0}.bin",

@@ -126,10 +126,10 @@ async fn add(State(e): State<Engine>, Json(body): Json<BrowserAdd>) -> impl Into
         e.push_popup(PopupEvent::Pending { key, filename, size: body.req.size_hint, host });
         key
     });
-    let (resp, id, fail) = take(&e, body, html_mime).await;
+    let (resp, task, fail) = take(&e, body, html_mime).await;
     if let Some(key) = key {
-        e.push_popup(match (id, fail) {
-            (Some(id), _) => PopupEvent::Bound { key, id },
+        e.push_popup(match (task, fail) {
+            (Some((id, existed)), _) => PopupEvent::Bound { key, id, existed },
             (None, Some(reason)) => PopupEvent::Failed { key, reason },
             (None, None) => PopupEvent::Dropped { key },
         });
@@ -146,7 +146,7 @@ fn unsupported_scheme(url: &str) -> Option<&'static str> {
     }
 }
 
-type Taken = (AddResp, Option<Uuid>, Option<String>);
+type Taken = (AddResp, Option<(Uuid, bool)>, Option<String>);
 
 /// Expected hand-back to the browser (small file, web page, …): no error shown.
 fn reject(reason: impl Into<String>, size: Option<u64>) -> Taken {
@@ -206,7 +206,7 @@ async fn take(e: &Engine, body: BrowserAdd, html_mime: bool) -> Taken {
         }
     }
     match e.add(req, Some(&probe)) {
-        Ok(o) => (AddResp { accepted: true, reason: None, id: Some(o.id.to_string()), filename: Some(o.filename), size: probe.size }, Some(o.id), None),
+        Ok(o) => (AddResp { accepted: true, reason: None, id: Some(o.id.to_string()), filename: Some(o.filename), size: probe.size }, Some((o.id, o.existed)), None),
         Err(err) => fail(err.message.clone(), err.message, probe.size),
     }
 }

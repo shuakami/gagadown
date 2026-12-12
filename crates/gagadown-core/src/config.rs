@@ -95,7 +95,7 @@ pub struct Settings {
     pub display_backend: DisplayBackend,
 }
 
-/// Which display backend winit connects to on Linux.
+/// Which display backend GPUI connects to on Linux.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DisplayBackend {

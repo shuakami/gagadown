@@ -30,6 +30,7 @@ modules:
       - install -D packaging/flatpak/io.github.shuakami.GaGaDown.desktop /app/share/applications/io.github.shuakami.GaGaDown.desktop
       - install -D packaging/flatpak/io.github.shuakami.GaGaDown.metainfo.xml /app/share/metainfo/io.github.shuakami.GaGaDown.metainfo.xml
       - install -D packaging/flatpak/io.github.shuakami.GaGaDown.png /app/share/icons/hicolor/512x512/apps/io.github.shuakami.GaGaDown.png
+      - install -D crates/gagadown-app/LICENSE-GPUI /app/share/licenses/io.github.shuakami.GaGaDown/LICENSE-GPUI
       - install -D packaging/flatpak/NotoSansCJK-LICENSE.txt /app/share/licenses/io.github.shuakami.GaGaDown/NotoSansCJK-LICENSE.txt
     # 直接构建仓库 checkout：包始终随当前代码走，不再需要
     # “旧 tag tarball + 大补丁”的投稿式流程。

@@ -9,7 +9,7 @@ fn main() {
     if !windows {
         return;
     }
-    let assets = root.join("assets").canonicalize().unwrap();
+    let assets = root.join("assets");
     let p = |n: &str| assets.join(n).display().to_string().replace('\\', "/");
     let ver = env::var("CARGO_PKG_VERSION").unwrap();
     let nums: Vec<&str> = ver.split('.').collect();
@@ -45,5 +45,5 @@ END
     );
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("res.rc");
     fs::write(&out, rc).unwrap();
-    embed_resource::compile(&out, embed_resource::NONE).manifest_optional().unwrap();
+    embed_resource::compile(&out, embed_resource::NONE).manifest_required().unwrap();
 }

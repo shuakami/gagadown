@@ -22,7 +22,7 @@ use uuid::Uuid;
 #[derive(Clone, Debug)]
 pub enum PopupEvent {
     Pending { key: Uuid, filename: String, size: Option<u64>, host: String },
-    Bound { key: Uuid, id: Uuid },
+    Bound { key: Uuid, id: Uuid, existed: bool },
     Dropped { key: Uuid },
     /// Hand-off failed; the browser keeps the download. `reason` is shown to the user.
     Failed { key: Uuid, reason: String },
@@ -411,6 +411,9 @@ impl Engine {
     /// A second launch asks the running instance to bring its window forward.
     pub fn request_show(&self) {
         self.inner.show_requested.store(true, Ordering::SeqCst);
+        if let Some(wake) = self.inner.waker.read().clone() {
+            wake();
+        }
     }
 
     pub fn take_show_request(&self) -> bool {

@@ -59,29 +59,30 @@ jobs:
 
   windows:
     needs: version
-    runs-on: ubuntu-latest
+    # GPUI's D3D11 renderer compiles its HLSL with the Windows SDK's fxc.exe.
+    runs-on: windows-latest
     env:
       V: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Set version
+        shell: bash
         run: bash tools/set-version.sh "$V"
 
-      - name: Install toolchain
+      - name: Install NSIS
+        shell: pwsh
         run: |
-          # Only the x64 target is shipped; avoid downloading both i686
-          # variants and both threading runtimes from a slow mirror.
-          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix nsis zip
-          rustup target add x86_64-pc-windows-gnu
+          choco install nsis --no-progress -y
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows
 
       - name: Build
+        shell: bash
         run: bash tools/package.sh
 
       - uses: actions/upload-artifact@v4
@@ -103,7 +104,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          sudo apt-get install -y pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libx11-xcb-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -116,7 +117,7 @@ jobs:
           mkdir -p "dist/$D"
           cp target/release/GagaDown target/release/gagadown-cli "dist/$D/"
           cp assets/icon-source.png "dist/$D/gagadown.png"
-          cp LICENSE "dist/$D/"
+          cp LICENSE crates/gagadown-app/LICENSE-GPUI "dist/$D/"
           tar -C dist -czf "dist/$D.tar.gz" "$D"
           rm -rf "dist/$D"
 

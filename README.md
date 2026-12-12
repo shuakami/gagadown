@@ -24,7 +24,7 @@ GaGaDown 是一个专为速度设计、UI 美观的桌面下载器，原生支�
 - **精准接管**：探测到网页、登录鉴权或错误码时，自动将任务交还给浏览器，不盲目下载。
 - **浏览器扩展**：Chrome 可从网上应用店安装，Edge 提供内置插件。GaGaDown 未启动时，浏览器原生下载照常工作。
 - **安静运行**：Windows 与支持 StatusNotifier 托盘的 Linux 桌面可将主窗口收到托盘。开机静默启动和下载完成通知目前仅支持 Windows。
-- **界面锐利**：Windows 端接入系统级 ClearType 字体渲染，文字显示清晰。
+- **界面锐利**：Windows 使用 GPUI 的 DirectWrite 字体渲染和系统 DPI 缩放。
 
 ## 快速开始
 
@@ -54,9 +54,9 @@ flatpak-builder --user --install-deps-from=flathub --install --force-clean \
 flatpak run io.github.shuakami.GaGaDown
 ```
 
-上述命令需要已配置名为 `flathub` 的远程源以安装构建依赖。当前 manifest 使用 Freedesktop `25.08`，固定到 `v0.1.7` 的源码归档并应用 `gagadown-linux.patch`；更新源码 tag 时，也要同步检查 SHA-256、补丁和 `cargo-sources.json`。
+上述命令需要已配置名为 `flathub` 的远程源以安装构建依赖。当前 manifest 使用 Freedesktop `25.08` 和本地检出目录，修改 Rust 依赖后需要根据 `Cargo.lock` 重新生成 `cargo-sources.json`。
 
-Flatpak 默认可访问系统下载目录，其他目录可通过系统文件选择器授权。打开扩展商店会交给系统默认浏览器。此预览包强制使用 X11，在 Wayland 桌面通过 XWayland 运行。
+Flatpak 默认可访问系统下载目录，其他目录可通过系统文件选择器授权。打开扩展商店会交给系统默认浏览器。默认优先使用 X11，可在设置中切换到原生 Wayland。
 
 ### 浏览器插件
 
@@ -79,20 +79,20 @@ gagadown-cli proxies
 ## 从源码构建
 
 ```bash
-# Linux
+# Linux (Ubuntu)
+sudo apt install pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libx11-xcb-dev libwayland-dev
 cargo build --release -p gagadown-app -p gagadown-cli
 
-# Windows（在 Linux 上交叉编译，需要 mingw-w64、nsis、zip）
+# Windows（在 Windows 的 Git Bash 中运行，需要 MSVC、Windows SDK 的 fxc.exe、NSIS 和 7-Zip）
 bash tools/package.sh
 ```
 
 | 目录 | 内容 |
 | --- | --- |
 | `crates/gagadown-core` | 下载引擎、线路选择、任务管理、本地 API |
-| `crates/gagadown-app` | 桌面程序（egui + wgpu） |
+| `crates/gagadown-app` | 桌面程序（GPUI 0.3.0，Windows DirectWrite / D3D11，Linux wgpu） |
 | `crates/gagadown-cli` | 命令行 |
 | `extension` | 浏览器插件（Chrome / Edge，MV3） |
-| `patches` | eframe / epaint / egui-wgpu 的本地补丁 |
 
 推送到 `main` 后，GitHub Actions 会自动更新版本号、打 tag，并编译发布 Windows 与 Linux 的 Release。
 
@@ -102,7 +102,7 @@ bash tools/package.sh
 
 ## Known issue
 
-Linux 曾有两类小窗卡顿，均已修复：主窗口位于不可见工作区时 vsync 呈现阻塞（改为优先 Mailbox/Immediate 并按显示器刷新率限帧），以及主窗口隐藏到托盘后隐藏窗口重绘饿死事件循环（改为隐藏窗口延迟绘制）。Linux 版本默认走 X11/XWayland（原生 Wayland 无法可靠实现关闭到托盘），调试原生 Wayland 可用 `GAGADOWN_FORCE_WAYLAND=1`。
+Linux 默认优先使用 X11/XWayland。调试原生 Wayland 可用 `GAGADOWN_FORCE_WAYLAND=1`。关闭到托盘时 GPUI 销毁主窗口，保留下载引擎和事件循环。
 
 诊断默认关闭。使用包含诊断代码的构建复现时，先正常退出已有实例，再按需开启。日志与普通应用输出分离，写入数据目录的 `ui-debug.log`；每次启用时会重新创建该日志文件：
 
@@ -115,7 +115,7 @@ GAGADOWN_UI_TRACE=1 ./target/release/GagaDown
 # 本地日志位于 $XDG_DATA_HOME/gagadown/ui-debug.log（通常为 ~/.local/share/gagadown/ui-debug.log）
 ```
 
-抓取一段从主窗口在前台到切换工作区或退到托盘、随后小窗卡顿的日志，并记下触发时刻。诊断记录窗口事件处理、重绘调度、弹窗 UI/surface/绘制耗时，以及 GPU acquire、submit 和 present 阶段；日志异步写盘，避免文件 I/O 阻塞 UI 事件线程。不记录下载 URL 或文件名。
+抓取一段从主窗口在前台到切换工作区或退到托盘、随后小窗卡顿的日志，并记下触发时刻。诊断记录 GPUI 窗口创建错误和主界面、弹窗的渲染时间点及任务数量；日志异步写盘，避免文件 I/O 阻塞 UI 事件线程。不记录下载 URL 或文件名。
 
 <!-- LINK GROUP -->
 

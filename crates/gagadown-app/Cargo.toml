@@ -10,29 +10,32 @@ path = "src/main.rs"
 [dependencies]
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-anyhow = "1.0.104"
-directories = "6.0.0"
-eframe = { version = "0.36.2", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
-egui-phosphor = "0.14"
+gpui = { version = "=0.3.0", default-features = false, features = ["x11", "wayland"] }
+unicode-segmentation = "1.12"
+async-channel = "2.5"
 gagadown-core = { version = "0.1.0", path = "../gagadown-core" }
 parking_lot = "0.12.5"
 rfd = "0.17.2"
-png = "0.18"
+image = { version = "0.25", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query", "stream"] }
 tokio = { version = "1.53.2", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 uuid = "1.27.0"
 
+[target."cfg(not(windows))".dependencies]
+gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
+
 [build-dependencies]
 embed-resource = "3.0.11"
 
 [target."cfg(windows)".dependencies]
+# GaGaDown supplies the manifest and icon through build.rs. gpui_platform
+# would also embed GPUI's manifest, producing duplicate resource ID 1.
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
 tray-icon = "0.26"
-raw-window-handle = "0.6"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Environment"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.56.0"
 
 [target."cfg(target_os = \"linux\")".dependencies]
 ksni = { version = "0.3.7", default-features = false, features = ["async-io", "blocking"] }
-winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland"] }
