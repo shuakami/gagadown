@@ -49,7 +49,7 @@ fn hide_main_window(ctx: &egui::Context) {
     if IS_WAYLAND.load(Ordering::Relaxed) {
         ctx.request_repaint();
     } else {
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(false));
     }
 }
 
@@ -63,9 +63,9 @@ fn show_main_window(ctx: &egui::Context) {
             ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
         );
     } else {
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
     }
 }
 
@@ -4247,6 +4247,7 @@ impl App {
 
     fn show_in_main(&mut self, ctx: &egui::Context, id: Uuid) {
         self.selected = Some(id);
+        self.page = Page::Downloads;
         self.hidden.store(false, Ordering::SeqCst);
         show_main_window(ctx);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
