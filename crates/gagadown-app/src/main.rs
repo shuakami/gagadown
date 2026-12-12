@@ -24,12 +24,12 @@ use crate::strings::{tr, trf};
 static ICON: &[u8] = include_bytes!("../../../assets/icon_256.rgba");
 static CJK_FONT: &[u8] = include_bytes!("../../../packaging/flatpak/NotoSansCJKsc-Regular.ttf");
 const DEFAULT_ACCENT: Color32 = Color32::from_rgb(0, 120, 212);
-const PAGE_TRANSITION_SECS: f32 = 0.42;
-const PAGE_TRANSITION_OFFSET: f32 = 18.0;
-const PAGE_EXIT_END: f32 = 0.55;
-const PAGE_ENTER_START: f32 = 0.32;
+const PAGE_TRANSITION_SECS: f32 = 0.14;
+const PAGE_TRANSITION_OFFSET: f32 = 10.0;
+const PAGE_EXIT_END: f32 = 0.45;
+const PAGE_ENTER_START: f32 = 0.12;
 const NAV_INDICATOR_HEIGHT: f32 = 48.0;
-const NAV_INDICATOR_SECS: f32 = 0.28;
+const NAV_INDICATOR_SECS: f32 = 0.14;
 
 /// Wayland can't unmap a mapped window or un-minimize one, so the hide/show
 /// tray commands differ from X11. Set from the chosen winit backend at startup.
@@ -1002,7 +1002,7 @@ fn seg_bar(ctx: &egui::Context, pt: &Painter, r: Rect, v: &TaskView, p: &Pal, ke
     pt.rect_filled(r, cr, p.track);
     let time = ctx.input(|i| i.time);
     let done = v.status == Status::Completed;
-    let f = spring(ctx, key.with("f"), if done { 1.0 } else { frac(v) }, 9.0, 0.0).clamp(0.0, 1.0);
+    let f = spring(ctx, key.with("f"), if done { 1.0 } else { frac(v) }, 20.0, 0.0).clamp(0.0, 1.0);
     if let Some(t) = since_on(ctx, key.with("done"), done && !v.file_missing) {
         // Fill runs out to the end, the bar eases from accent into green, one bright pass.
         let fill = Rect::from_min_size(r.min, vec2(r.width() * f, r.height()));
@@ -1046,7 +1046,7 @@ fn seg_bar(ctx: &egui::Context, pt: &Painter, r: Rect, v: &TaskView, p: &Pal, ke
                 continue;
             }
             let a = s.start as f32 / size as f32;
-            let b = spring(ctx, key.with(("s", s.start)), s.done as f32 / size as f32, 9.0, a);
+            let b = spring(ctx, key.with(("s", s.start)), s.done as f32 / size as f32, 20.0, a);
             let seg = Rect::from_x_y_ranges(x(a)..=x(b).max(x(a) + 1.0), r.y_range());
             shape.rect_filled(seg, 0.0, if s.active { col } else { col.gamma_multiply(0.8) });
             filled.push(seg);
@@ -2301,7 +2301,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        if self.last_refresh.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
+        if self.last_refresh.is_some_and(|t| t.elapsed() < Duration::from_millis(50)) {
             return;
         }
         self.last_refresh = Some(Instant::now());
@@ -2753,7 +2753,7 @@ impl App {
 
         let peak = v.history.iter().cloned().fold(0.0f32, f32::max) as f64;
         let key = Id::new(("hero", v.id));
-        let net = spring(&ctx, key.with("spd"), v.speed as f32, 5.0, 0.0) as f64;
+        let net = spring(&ctx, key.with("spd"), v.speed as f32, 16.0, 0.0) as f64;
         let stats = [
             (tr("网络"), speed(net)),
             (tr("峰值"), speed(peak.max(v.speed))),
@@ -4311,7 +4311,7 @@ impl App {
                 }
                 text_line(&pt, pos2(r1.right() + 12.0, y), Align2::LEFT_CENTER, extra.join("   "), font(12.0), p.weak.gamma_multiply(a), b.right() - r1.right() - 12.0);
             } else {
-                let sp = speed(spring(&ctx, key.with("spd"), v.speed as f32, 5.0, 0.0) as f64);
+                let sp = speed(spring(&ctx, key.with("spd"), v.speed as f32, 16.0, 0.0) as f64);
                 let (line, lc) = match v.status {
                     Status::Running => match v.eta_secs {
                         Some(e) => (trf("{}   剩余 {}   {} 连接", &[&sp, &dur(e), &v.connections]), p.weak),
@@ -4413,7 +4413,7 @@ impl eframe::App for App {
             self.decorated = true;
             win::decorate(frame);
         }
-        if self.accent_checked.elapsed() > Duration::from_secs(5) {
+        if self.accent_checked.elapsed() > Duration::from_secs(30) {
             self.accent_checked = Instant::now();
             let a = win::accent().unwrap_or(DEFAULT_ACCENT);
             if a != self.accent {
@@ -4441,7 +4441,7 @@ impl eframe::App for App {
         let busy = self.views.iter().any(|v| matches!(v.status, Status::Running | Status::Queued))
             || self.engine.is_detecting()
             || matches!(*self.update.lock(), update::Stage::Checking | update::Stage::Downloading(_) | update::Stage::Installing);
-        ctx.request_repaint_after(Duration::from_millis(if busy { 250 } else { 1000 }));
+        ctx.request_repaint_after(Duration::from_millis(if busy { 66 } else { 1000 }));
     }
 
     fn on_exit(&mut self) {
@@ -4512,14 +4512,12 @@ impl App {
         egui::Panel::top("title").exact_size(36.0).frame(egui::Frame::new().fill(p.chrome)).show(ui, |ui| self.title_bar(ui, &p));
         egui::Panel::bottom("status").exact_size(22.0).frame(egui::Frame::new().fill(p.chrome)).show(ui, |ui| self.status_bar(ui, &p));
         egui::Panel::left("activity").exact_size(48.0).resizable(false).frame(egui::Frame::new().fill(p.editor)).show(ui, |ui| self.activity_bar(ui, &p));
-        let page_layer = ui.layer_id();
         let page_progress = self.page_transition.as_ref().map_or(1.0, |transition| {
             let now = Instant::now();
             transition.enter_progress(now)
         });
         self.page_progress(&ctx);
         let direction = self.page_transition.as_ref().map_or(1.0, |transition| transition.direction);
-        let first_page_shape = ctx.graphics(|layers| layers.get(page_layer).map_or(0, |list| list.next_idx().0));
         if self.page == Page::Downloads {
             if let Some(v) = self.selected.and_then(|id| self.views.iter().find(|v| v.id == id)).cloned() {
                 egui::Panel::right("detail")
@@ -4537,12 +4535,9 @@ impl App {
             Page::Extension => self.extension_page(ui, &p),
             Page::Settings => self.settings_page(ui, &p),
         }));
-        self.page_snapshot = ctx.graphics(|layers| {
-            layers
-                .get(page_layer)
-                .map(|list| list.all_entries().skip(first_page_shape).cloned().collect())
-                .unwrap_or_default()
-        });
+        if self.page_transition.is_none() {
+            self.page_snapshot.clear();
+        }
         if let Some(transition) = self.page_transition.as_ref() {
             let eased = transition.exit_progress(Instant::now());
             let scale = 1.0 - 0.005 * eased;
