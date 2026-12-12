@@ -2134,8 +2134,6 @@ fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let read = |c: &[&str]| c.iter().find_map(|p| std::fs::read(p).ok());
     let mut base = Vec::new();
-    fonts.font_data.insert("cjk".into(), Arc::new(egui::FontData::from_static(CJK_FONT).tweak(sharp())));
-    base.push("cjk".to_string());
     if let Some(d) = read(&[
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\msyh.ttf",
@@ -2148,6 +2146,8 @@ fn setup_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("ui".into(), Arc::new(egui::FontData::from_owned(d).tweak(sharp())));
         base.push("ui".to_string());
     }
+    fonts.font_data.insert("cjk".into(), Arc::new(egui::FontData::from_static(CJK_FONT).tweak(sharp())));
+    base.push("cjk".to_string());
     if let Some(d) = read(&["C:\\Windows\\Fonts\\consola.ttf"]) {
         fonts.font_data.insert("mono".into(), Arc::new(egui::FontData::from_owned(d).tweak(sharp())));
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
@@ -2161,8 +2161,8 @@ fn setup_fonts(ctx: &egui::Context) {
     let mut icons = vec!["phosphor".to_string()];
     icons.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
     fonts.families.insert(FontFamily::Name("icons".into()), icons);
-    if !base.is_empty() {
-        fonts.families.entry(FontFamily::Monospace).or_default().push("cjk".into());
+    for f in &base {
+        fonts.families.entry(FontFamily::Monospace).or_default().push(f.clone());
     }
     let mut bold_fam: Vec<String> = Vec::new();
     if let Some(d) = read(&["C:\\Windows\\Fonts\\msyhbd.ttc", "C:\\Windows\\Fonts\\msyhbd.ttf", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]) {
@@ -4159,17 +4159,18 @@ impl App {
                 None => None,
             };
             let title = view.as_ref().map(|v| v.filename.clone()).unwrap_or_else(|| pop.name.clone());
+            let vid = egui::ViewportId::from_hash_of(("popup", pop.key));
             let builder = egui::ViewportBuilder::default()
                 .with_title(title)
                 .with_inner_size([440.0, 196.0])
                 .with_position(pop.pos)
                 .with_decorations(false)
                 .with_resizable(false)
-                .with_always_on_top()
+                .with_active(false)
                 .with_app_id("io.github.shuakami.GaGaDown")
                 .with_icon(self.icon.clone());
             let mut close = false;
-            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("popup", pop.key)), builder, |ui, _| {
+            ctx.show_viewport_immediate(vid, builder, |ui, _| {
                 close = match &view {
                     Some(v) => self.popup_ui(ui, v, pop.key, p),
                     None => self.pending_ui(ui, &pop, p),
@@ -4180,6 +4181,8 @@ impl App {
                     self.dismissed.insert(pop.key);
                 }
                 self.popups.retain(|x| x.key != pop.key);
+                ctx.send_viewport_cmd_to(vid, ViewportCommand::Close);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         }
     }
@@ -4191,14 +4194,16 @@ impl App {
         let full = ui.max_rect();
         let pt = ui.painter().clone();
         let strip = Rect::from_min_size(full.min, vec2(full.width(), 32.0));
-        let drag = ui.interact(strip, drag_id, Sense::drag());
+        let close_r = Rect::from_min_size(pos2(strip.right() - 46.0, strip.top()), vec2(46.0, 32.0));
+        let drag_r = Rect::from_min_max(strip.min, pos2(close_r.left(), strip.max.y));
+        let drag = ui.interact(drag_r, drag_id, Sense::drag());
         if drag.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         let ir = Rect::from_center_size(pos2(strip.left() + 18.0, strip.center().y), vec2(14.0, 14.0));
         egui::Image::new(egui::load::SizedTexture::new(tex.id(), ir.size())).paint_at(ui, ir);
         pt.text(pos2(strip.left() + 34.0, strip.center().y), Align2::LEFT_CENTER, "GaGaDown", font(12.0), p.weak);
-        let close = chrome_btn(ui, Rect::from_min_size(pos2(strip.right() - 46.0, strip.top()), vec2(46.0, 32.0)), Glyph::Close, p);
+        let close = chrome_btn(ui, close_r, Glyph::Close, p);
         pt.rect_stroke(full, 0.0, Stroke::new(1.0, p.line), StrokeKind::Inside);
         (Rect::from_min_max(pos2(full.left() + 20.0, strip.bottom() + 14.0), pos2(full.right() - 20.0, full.bottom() - 16.0)), close)
     }
