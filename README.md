@@ -78,6 +78,8 @@ gagadown-cli proxies
 
 ## 从源码构建
 
+GPUI 0.3.0 需要 Rust 1.100 或更新版本。Flatpak 构建使用清单中固定的 Rust 1.100.0。
+
 ```bash
 # Linux (Ubuntu)
 sudo apt install pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libx11-xcb-dev libwayland-dev
