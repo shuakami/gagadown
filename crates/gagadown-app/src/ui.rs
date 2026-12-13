@@ -232,6 +232,7 @@ fn file_glyph(name: &str, p: &Pal) -> (&'static str, u32) {
 fn icon(glyph: &'static str, sz: f32) -> Div {
     div()
         .font_family("Phosphor")
+        .font_weight(FontWeight::NORMAL)
         .text_size(px(sz))
         .line_height(px(sz))
         .child(glyph)

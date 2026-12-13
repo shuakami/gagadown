@@ -1077,6 +1077,8 @@ fn main() {
     application(&st).with_quit_mode(QuitMode::Explicit).run(move |cx| {
         for (name, bytes) in [
             ("Inter", include_bytes!("../../../assets/Inter.ttf").as_slice()),
+            // Keep a dummy U+006D ('m') glyph in Phosphor.ttf: GPUI's Linux CosmicTextSystem
+            // skips any primary font face whose charmap lacks 'm'.
             ("Phosphor", include_bytes!("../../../assets/Phosphor.ttf").as_slice()),
         ] {
             if let Err(err) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(bytes)]) {
