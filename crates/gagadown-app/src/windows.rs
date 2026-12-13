@@ -1,7 +1,4 @@
 use super::*;
-#[cfg(target_os = "linux")]
-use crate::ui::{button, col, row};
-
 /// Each window gets its own render root. The model and Tokio engine live
 /// independently of the windows, including while the app is in the tray.
 struct Root {
@@ -11,53 +8,13 @@ struct Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.desktop.update(cx, |app, cx| {
-            let body = app.render(self.popup, window, cx);
-            #[cfg(target_os = "linux")]
-            if matches!(window.window_decorations(), gpui::Decorations::Client { .. }) {
-                // Wayland compositors without server decorations need a draggable
-                // area separate from the clickable controls.
-                let key = self.popup;
-                let drag = div()
-                    .flex_1()
-                    .pl_3()
-                    .child("GaGaDown")
-                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.start_window_move());
-                let title = row()
-                    .h(px(38.))
-                    .flex_shrink_0()
-                    .child(drag)
-                    .child(button(cx, "minimize", "−", |_, w, _| w.minimize_window()))
-                    .child(button(cx, "zoom", "□", |_, w, _| w.zoom_window()))
-                    .child(button(cx, "close-window", "×", move |app, w, cx| {
-                        app.closing(key, w, cx);
-                        w.remove_window();
-                    }));
-                let resize = div()
-                    .absolute()
-                    .bottom_0()
-                    .right_0()
-                    .size(px(12.))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                        window.start_window_resize(gpui::ResizeEdge::BottomRight)
-                    });
-                let p = Pal::new(window, app.accent);
-                return col()
-                    .relative()
-                    .size_full()
-                    .bg(rgb(p.panel))
-                    .text_color(rgb(p.text))
-                    .child(title)
-                    .child(div().flex_1().min_h_0().child(body))
-                    .child(resize);
-            }
-            body
-        })
+        self.desktop
+            .update(cx, |app, cx| app.render(self.popup, window, cx))
     }
 }
 
 impl Desktop {
-    fn closing(&mut self, popup: Option<Uuid>, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn closing(&mut self, popup: Option<Uuid>, window: &Window, cx: &mut Context<Self>) {
         if let Some(key) = popup {
             self.dismiss_popup(key);
         } else {
@@ -77,7 +34,10 @@ impl Desktop {
             return;
         }
         if let Some(handle) = self.main {
-            if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            if handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
                 return;
             }
         }
@@ -88,10 +48,11 @@ impl Desktop {
     fn open(&mut self, popup: Option<Uuid>, cx: &mut Context<Self>) {
         let main = popup.is_none();
         let bounds = if main {
-            self.bounds
-                .unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1020.), px(690.)), cx)))
+            self.bounds.unwrap_or_else(|| {
+                WindowBounds::Windowed(Bounds::centered(None, size(px(1120.), px(720.)), cx))
+            })
         } else {
-            let mut rect = Bounds::centered(None, size(px(540.), px(252.)), cx);
+            let mut rect = Bounds::centered(None, size(px(440.), px(196.)), cx);
             let offset = px((self.popups.len().saturating_sub(1) % 6) as f32 * 24.);
             rect.origin.x += offset;
             rect.origin.y += offset;
@@ -99,16 +60,17 @@ impl Desktop {
         };
         let options = WindowOptions {
             window_bounds: Some(bounds),
-            window_decorations: Some(gpui::WindowDecorations::Server),
             window_min_size: Some(if main {
                 size(px(760.), px(490.))
             } else {
-                size(px(510.), px(235.))
+                size(px(440.), px(196.))
             }),
             // GPUI's PopUp style sets WS_EX_TOPMOST on Windows.
             kind: gpui::WindowKind::Normal,
             focus: main,
+            window_decorations: Some(gpui::WindowDecorations::Client),
             titlebar: Some(TitlebarOptions {
+                appears_transparent: true,
                 title: Some("GaGaDown".into()),
                 ..Default::default()
             }),
@@ -182,7 +144,11 @@ impl Desktop {
             && pop.error.is_none()
         {
             if let Some(id) = pop.task {
-                if !self.views.iter().any(|v| v.id == id && v.status == Status::Completed) {
+                if !self
+                    .views
+                    .iter()
+                    .any(|v| v.id == id && v.status == Status::Completed)
+                {
                     self.remove(id, RemoveMode::DeleteFiles);
                 }
             } else {
@@ -204,7 +170,10 @@ impl Desktop {
         let missing: Vec<_> = self
             .popups
             .iter()
-            .filter(|p| p.task.is_some_and(|id| !self.views.iter().any(|v| v.id == id)))
+            .filter(|p| {
+                p.task
+                    .is_some_and(|id| !self.views.iter().any(|v| v.id == id))
+            })
             .map(|p| p.key)
             .collect();
         for key in missing {

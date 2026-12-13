@@ -31,6 +31,8 @@ actions!(
 );
 
 pub struct TextInput {
+    blink: Option<gpui::Task<()>>,
+    caret_hidden: bool,
     scroll: Pixels,
     focus_handle: FocusHandle,
     pub content: SharedString,
@@ -156,8 +158,14 @@ impl TextInput {
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.reset_blink();
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
+    }
+
+    fn reset_blink(&mut self) {
+        self.blink = None;
+        self.caret_hidden = false;
     }
 
     fn cursor_offset(&self) -> usize {
@@ -195,6 +203,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.reset_blink();
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
     }
@@ -260,6 +269,7 @@ impl TextInput {
         self.last_layout = None;
         self.last_bounds = None;
         self.is_selecting = false;
+        self.reset_blink();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -296,6 +306,7 @@ impl EntityInputHandler for TextInput {
     fn set_selected_text_range(&mut self, range_utf16: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_range = self.range_from_utf16(&range_utf16);
         self.selection_reversed = false;
+        self.reset_blink();
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -310,6 +321,7 @@ impl EntityInputHandler for TextInput {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.reset_blink();
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(Edited);
         cx.notify();
@@ -332,6 +344,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
+        self.reset_blink();
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(Edited);
         cx.notify();
@@ -369,6 +382,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
 
+        self.reset_blink();
         window.notify_text_input_changed(&self.focus_handle);
         if !self.composing() {
             cx.emit(Edited);
@@ -537,8 +551,8 @@ impl Element for TextElement {
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(2.), bounds.bottom() - bounds.top()),
+                        point(bounds.left() + cursor_pos, bounds.top() + px(3.)),
+                        size(px(1.), bounds.size.height - px(6.)),
                     ),
                     style.color,
                 )),
@@ -594,13 +608,26 @@ impl Element for TextElement {
         )
         .unwrap();
 
-        if focus_handle.is_focused(window)
+        let focused = focus_handle.is_focused(window) && window.is_window_active();
+        if focused && !self.input.read(cx).caret_hidden
             && let Some(cursor) = prepaint.cursor.take()
         {
             window.paint_quad(cursor);
         }
 
-        self.input.update(cx, |input, _cx| {
+        self.input.update(cx, |input, cx| {
+            if !focused || !input.selected_range.is_empty() {
+                input.reset_blink();
+            } else if input.blink.is_none() {
+                input.blink = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(530)).await;
+                    let _ = this.update(cx, |input, cx| {
+                        input.caret_hidden = !input.caret_hidden;
+                        input.blink = None;
+                        cx.notify();
+                    });
+                }));
+            }
             input.scroll = prepaint.scroll;
             input.last_layout = Some(line);
             input.last_bounds = Some(input_bounds);
@@ -649,6 +676,8 @@ impl Focusable for TextInput {
 impl TextInput {
     pub fn new(value: String, placeholder: &'static str, cx: &mut Context<Self>) -> Self {
         Self {
+            blink: None,
+            caret_hidden: false,
             focus_handle: cx.focus_handle().tab_stop(true),
             content: value.into(),
             placeholder: placeholder.into(),

@@ -3,7 +3,10 @@ use ui::{button, col, heading, row};
 
 fn setting(label: &'static str, control: impl IntoElement) -> Div {
     row()
-        .min_h(px(40.))
+        .min_h(px(48.))
+        .border_t_1()
+        .border_color(rgba(0x88888825))
+        .text_size(px(13.))
         .child(div().w(px(215.)).flex_shrink_0().child(tr(label)))
         .child(row().flex_1().justify_end().child(control))
 }
@@ -49,6 +52,7 @@ impl Desktop {
         for (i, (value, label)) in lang_options().into_iter().enumerate() {
             choices = choices.child(
                 button(cx, ("lang", i), label, move |app, _, cx| {
+                    app.language_menu = false;
                     app.draft.language = value;
                     app.save_settings(cx);
                 })
@@ -86,20 +90,29 @@ impl Desktop {
         setting(
             label,
             p.field(field)
-                .when(self.invalid_fields.contains(label), |d| d.border_color(rgb(p.red))),
+                .when(self.invalid_fields.contains(label), |d| {
+                    d.border_color(rgb(p.red))
+                }),
         )
     }
 
     fn pick_folder(&self, cache: bool) {
         let tx = self.tx.clone();
         let path = if cache {
-            self.draft.cache_dir.as_ref().unwrap_or(&self.draft.download_dir)
+            self.draft
+                .cache_dir
+                .as_ref()
+                .unwrap_or(&self.draft.download_dir)
         } else {
             &self.draft.download_dir
         }
         .clone();
         self.rt.spawn(async move {
-            if let Some(folder) = rfd::AsyncFileDialog::new().set_directory(path).pick_folder().await {
+            if let Some(folder) = rfd::AsyncFileDialog::new()
+                .set_directory(path)
+                .pick_folder()
+                .await
+            {
                 let _ = tx.send(Signal::Folder(cache, folder.path().into())).await;
             }
         });
@@ -109,10 +122,10 @@ impl Desktop {
         macro_rules! toggle {
             ($label:literal,$($key:ident).+) => {{
                 let enabled=self.draft.$($key).+;
-                setting($label,button(cx,$label,tr(if enabled{"开启"}else{"关闭"}),|a,_,cx|{
+                setting($label,button(cx,$label,"",|a,_,cx|{
                     a.draft.$($key).+ = !a.draft.$($key).+;
                     a.save_settings(cx);
-                }).when(enabled,|b|b.bg(rgb(p.tint)).text_color(rgb(p.accent))))
+                }).rounded_full().w(px(34.)).h(px(20.)).p_0().relative().bg(rgb(if enabled{p.accent}else{p.weak})).child(div().absolute().left(px(if enabled{17.}else{3.})).size(px(14.)).rounded_full().bg(rgb(0xffffff))))
             }};
         }
         macro_rules! number {
@@ -128,7 +141,8 @@ impl Desktop {
         }
         let mut general = p
             .card()
-            .child(heading(tr("常规")))
+            .gap_0()
+            .py_1()
             .child(setting("语言", self.languages(p, cx)));
         #[cfg(windows)]
         {
@@ -154,7 +168,7 @@ impl Desktop {
                 .child(setting("显示后端", choices))
                 .child(p.sub(tr("Linux 使用的显示服务器，更改后自动重启生效")));
         }
-        let mut downloads = p.card().child(heading(tr("下载")));
+        let mut downloads = p.card().gap_0().py_1();
         for (cache, label, dir) in [
             (false, "下载目录", Some(&self.draft.download_dir)),
             (true, "缓存目录", self.draft.cache_dir.as_ref()),
@@ -162,12 +176,12 @@ impl Desktop {
             let path = dir
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| tr("默认").to_string());
-            let mut controls = row().flex_1().child(p.sub(path).truncate().flex_1()).child(button(
-                cx,
-                label,
-                tr("更改"),
-                move |a, _, _| a.pick_folder(cache),
-            ));
+            let mut controls = row()
+                .flex_1()
+                .child(p.sub(path).truncate().flex_1())
+                .child(button(cx, label, tr("更改"), move |a, _, _| {
+                    a.pick_folder(cache)
+                }));
             if cache && dir.is_some() {
                 controls = controls.child(button(cx, "reset-dir", tr("默认"), |app, _, cx| {
                     app.draft.cache_dir = None;
@@ -179,7 +193,13 @@ impl Desktop {
         downloads = downloads
             .child(number!("同时下载任务", max_concurrent_tasks, 1, 64, 1))
             .child(number!("初始连接数", initial_connections, 1, 256, 1))
-            .child(number!("单任务最大连接数", max_connections_per_task, 1, 256, 1))
+            .child(number!(
+                "单任务最大连接数",
+                max_connections_per_task,
+                1,
+                256,
+                1
+            ))
             .child(number!("全局最大连接数", max_connections_total, 1, 4096, 1))
             .child(number!("最小分段 (KB)", min_split_size, 64, 65536, 1024))
             .child(number!("限速 (KB/s)", speed_limit, 0, 10_000_000, 1024))
@@ -201,14 +221,19 @@ impl Desktop {
         let found = self.engine.detected_proxies();
         let network = p
             .card()
-            .child(heading(tr("网络")))
+            .gap_0()
+            .py_1()
             .child(setting("代理模式", modes))
-            .child(
-                self.edit(p, cx, "代理地址", self.draft.proxy.proxies.join(" "), |s, text| {
+            .child(self.edit(
+                p,
+                cx,
+                "代理地址",
+                self.draft.proxy.proxies.join(" "),
+                |s, text| {
                     s.proxy.proxies = text.split_whitespace().map(str::to_owned).collect();
                     true
-                }),
-            )
+                },
+            ))
             .child(p.sub(tr("多个代理地址用空格分隔")))
             .child(toggle!("自动探测本机代理", proxy.auto_detect))
             .child(toggle!("使用系统代理", proxy.use_system))
@@ -229,28 +254,54 @@ impl Desktop {
                         |a, _, _| a.engine.detect_proxies(),
                     )),
             ))
-            .child(
-                self.edit(p, cx, "User-Agent", self.draft.user_agent.clone(), |s, text| {
+            .child(self.edit(
+                p,
+                cx,
+                "User-Agent",
+                self.draft.user_agent.clone(),
+                |s, text| {
                     s.user_agent = text.to_owned();
                     true
-                }),
-            );
+                },
+            ));
         let browser = p
             .card()
-            .child(heading(tr("浏览器")))
-            .child(number!("接管最小文件 (KB)", takeover_min_size, 0, 10_000_000, 1024))
+            .gap_0()
+            .py_1()
+            .child(number!(
+                "接管最小文件 (KB)",
+                takeover_min_size,
+                0,
+                10_000_000,
+                1024
+            ))
             .child(number!("本地端口", api_port, 1024, 65535, 1))
             .child(p.sub(tr("重启后生效")));
         let cleanup = p
             .card()
-            .child(heading(tr("清理")))
-            .child(number!("回收站保留 (天)", deleted_retention_days, 0, 3650, 1))
-            .child(number!("孤儿文件自动清理 (天)", orphan_auto_clean_days, 0, 3650, 1))
+            .gap_0()
+            .py_1()
+            .child(number!(
+                "回收站保留 (天)",
+                deleted_retention_days,
+                0,
+                3650,
+                1
+            ))
+            .child(number!(
+                "孤儿文件自动清理 (天)",
+                orphan_auto_clean_days,
+                0,
+                3650,
+                1
+            ))
             .child(toggle!("完成后刷盘", sync_on_complete));
         let mut about = p.card().child(
             row()
                 .child(heading(format!("GaGaDown   v{}", env!("CARGO_PKG_VERSION"))).flex_1())
-                .child(button(cx, "check", self.update_label(), |app, _, _| app.start_update())),
+                .child(button(cx, "check", self.update_label(), |app, _, _| {
+                    app.start_update()
+                })),
         );
         if let update::Stage::Failed(e) = &*self.update.lock() {
             about = about.child(p.sub(e.clone()).text_color(rgb(p.red)));
@@ -265,17 +316,27 @@ impl Desktop {
                     cx.open_url("https://github.com/shuakami/gagadown")
                 }))
                 .child(button(cx, "privacy", tr("隐私政策"), |_, _, cx| {
-                    cx.open_url("https://github.com/shuakami/gagadown/blob/main/docs/privacy-policy.md")
+                    cx.open_url(
+                        "https://github.com/shuakami/gagadown/blob/main/docs/privacy-policy.md",
+                    )
                 })),
         );
         col()
-            .gap_4()
+            .gap_2()
+            .max_w(px(760.))
+            .child(heading(tr("设置")))
             .flex_shrink_0()
+            .child(heading(tr("常规")).text_size(px(14.5)).mt_4())
             .child(general)
+            .child(heading(tr("下载")).text_size(px(14.5)).mt_4())
             .child(downloads)
+            .child(heading(tr("网络")).text_size(px(14.5)).mt_4())
             .child(network)
+            .child(heading(tr("浏览器")).text_size(px(14.5)).mt_4())
             .child(browser)
+            .child(heading(tr("清理")).text_size(px(14.5)).mt_4())
             .child(cleanup)
             .child(about)
+            .child(button(cx, "quit", tr("退出"), |_, _, cx| cx.quit()))
     }
 }

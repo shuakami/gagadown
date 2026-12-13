@@ -569,6 +569,12 @@ struct Desktop {
     deleted: Vec<DeletedRecord>,
     page: Page,
     selected: Option<Uuid>,
+    collapsed: [bool; 3],
+    browser_tab: usize,
+    language_menu: bool,
+    detail_width: f32,
+    resizing: bool,
+    graph_sample: Option<(Uuid, usize, u32, Instant)>,
     downloads_scroll: gpui::ScrollHandle,
     invalid_fields: HashSet<&'static str>,
     input: Entity<TextInput>,
@@ -635,6 +641,12 @@ impl Desktop {
             deleted: Vec::new(),
             page: Page::Downloads,
             selected: None,
+            collapsed: [false; 3],
+            browser_tab: 0,
+            language_menu: false,
+            detail_width: 320.,
+            resizing: false,
+            graph_sample: None,
             downloads_scroll: gpui::ScrollHandle::new(),
             invalid_fields: HashSet::new(),
             mock_preview: None,
@@ -651,7 +663,7 @@ impl Desktop {
             fields: HashMap::new(),
             dirty: None,
             geo: HashMap::new(),
-            accent: win::accent().unwrap_or(0x1374d5),
+            accent: win::accent().unwrap_or(0x007acc),
         }
     }
 
@@ -1063,6 +1075,14 @@ fn main() {
     let app_engine = engine.clone();
     let engine_dir = engine.data_dir().to_owned();
     application(&st).with_quit_mode(QuitMode::Explicit).run(move |cx| {
+        for (name, bytes) in [
+            ("Inter", include_bytes!("../../../assets/Inter.ttf").as_slice()),
+            ("Phosphor", include_bytes!("../../../assets/Phosphor.ttf").as_slice()),
+        ] {
+            if let Err(err) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(bytes)]) {
+                tracing::warn!("Failed to load {name}: {err}");
+            }
+        }
         input::bind_keys(cx);
         #[cfg(not(windows))]
         if let Err(err) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(CJK_FONT)]) {
