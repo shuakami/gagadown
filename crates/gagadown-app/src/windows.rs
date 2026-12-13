@@ -169,6 +169,7 @@ impl Desktop {
     }
 
     pub(super) fn dismiss_popup(&mut self, key: Uuid) {
+        self.anim.drop_popup(key);
         if let Some(i) = self.popups.iter().position(|p| p.key == key) {
             let pop = self.popups.remove(i);
             if pop.task.is_none() && pop.error.is_none() {
@@ -199,6 +200,7 @@ impl Desktop {
     }
 
     fn close_popup(&mut self, key: Uuid, cx: &mut App) {
+        self.anim.drop_popup(key);
         if let Some(i) = self.popups.iter().position(|p| p.key == key) {
             if let Some(handle) = self.popups.remove(i).window {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -231,6 +233,7 @@ impl Desktop {
                     host,
                 } => {
                     if !self.popups.iter().any(|p| p.key == key) {
+                        self.anim.mark_popup_pending(key);
                         self.popups.push(Pop {
                             key,
                             task: None,

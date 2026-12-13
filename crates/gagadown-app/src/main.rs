@@ -26,6 +26,7 @@ use gpui::{
 use input::TextInput;
 use platform::win;
 use std::collections::{HashMap, HashSet};
+mod anim;
 mod diagnostics;
 mod input;
 mod platform;
@@ -521,6 +522,12 @@ enum Signal {
     Geo(String, Option<(String, String)>),
 }
 
+struct ErrorReport {
+    name: String,
+    summary: String,
+    text: String,
+}
+
 struct Desktop {
     rt: tokio::runtime::Handle,
     engine: Engine,
@@ -545,14 +552,17 @@ struct Desktop {
     controls: settings::Controls,
     detail_width: f32,
     resizing: bool,
-    graph_sample: Option<(Uuid, usize, u32, Instant)>,
+    anim: anim::Animator,
     downloads_scroll: gpui::ScrollHandle,
     input: Entity<TextInput>,
     mock_preview: Option<MockDownloadPreview>,
     dev_warning: bool,
-    report: Option<String>,
+    report: Option<ErrorReport>,
+    removing: Option<Uuid>,
+    remove_mode: RemoveMode,
     remove_menu: Option<ui::RemoveMenu>,
-    toast: Option<(Instant, String, bool)>,
+    toasts: Vec<(u64, Instant, String, bool)>,
+    toast_seq: u64,
     browsers: Vec<Browser>,
     ext_guide: Option<ExtGuide>,
     update: update::State,
@@ -563,6 +573,7 @@ struct Desktop {
     fields: HashMap<&'static str, Entity<TextInput>>,
     dirty: Option<Instant>,
     geo: HashMap<String, Option<(String, String)>>,
+    speed_history: HashMap<Uuid, Vec<f32>>,
     accent: u32,
 }
 
@@ -615,13 +626,16 @@ impl Desktop {
             controls: settings::Controls::default(),
             detail_width: 320.,
             resizing: false,
-            graph_sample: None,
+            anim: anim::Animator::new(),
             downloads_scroll: gpui::ScrollHandle::new(),
             mock_preview: None,
             dev_warning: dev_mode(),
             report: None,
+            removing: None,
+            remove_mode: RemoveMode::TrashFiles,
             remove_menu: None,
-            toast: None,
+            toasts: Vec::new(),
+            toast_seq: 0,
             browsers: browsers(),
             ext_guide: None,
             cache: None,
@@ -629,6 +643,7 @@ impl Desktop {
             fields: HashMap::new(),
             dirty: None,
             geo: HashMap::new(),
+            speed_history: HashMap::new(),
             accent: win::accent().unwrap_or(0x007acc),
         }
     }
@@ -673,11 +688,27 @@ impl Desktop {
         .detach();
     }
 
-    fn apply_views(&mut self, views: Vec<TaskView>, cx: &mut Context<Self>) {
-        self.views = views;
+    fn apply_views(&mut self, mut views: Vec<TaskView>, cx: &mut Context<Self>) {
         if let Some(mock) = &self.mock_preview {
-            self.views.insert(0, mock.view(Instant::now()));
+            views.insert(0, mock.view(Instant::now()));
         }
+        for v in &mut views {
+            if !v.history.is_empty() {
+                self.speed_history.insert(v.id, v.history.clone());
+            } else if v.status == Status::Paused
+                && let Some(cached) = self.speed_history.get(&v.id)
+            {
+                v.history = cached.clone();
+            } else if v.status == Status::Completed {
+                self.speed_history.remove(&v.id);
+            }
+        }
+        self.views = views;
+        let live_ids: HashSet<Uuid> = self.views.iter().map(|v| v.id).collect();
+        self.speed_history.retain(|id, _| live_ids.contains(id));
+        self.anim.prune_tasks(&live_ids);
+        self.anim
+            .check_welcome_transition(!self.views.is_empty() || !self.handoff_fails.is_empty());
         // A popup may have been bound after this snapshot started.
         if !self.refresh_pending {
             self.close_missing_popups(cx);
@@ -686,13 +717,8 @@ impl Desktop {
             self.deleted = self.engine.deleted();
             self.deleted.sort_by_key(|d| std::cmp::Reverse(d.deleted_at));
         }
-        if self
-            .toast
-            .as_ref()
-            .is_some_and(|t| t.0.elapsed() > Duration::from_secs(4))
-        {
-            self.toast = None;
-        }
+        self.toasts
+            .retain(|(_, at, _, _)| at.elapsed().as_secs_f32() < 4.0);
         for n in self.engine.take_notices() {
             self.toast(n.text, false);
         }
@@ -816,7 +842,13 @@ impl Desktop {
     }
 
     fn toast(&mut self, s: impl Into<String>, bad: bool) {
-        self.toast = Some((Instant::now(), s.into(), bad));
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.toasts
+            .push((self.toast_seq, Instant::now(), s.into(), bad));
+        if self.toasts.len() > 4 {
+            let excess = self.toasts.len() - 4;
+            self.toasts.drain(..excess);
+        }
     }
 
     fn add_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -837,6 +869,7 @@ impl Desktop {
                 Err(e) => self.toast(format!("{e}"), true),
             }
         }
+        let was_empty = self.views.is_empty() && self.handoff_fails.is_empty();
         if added == 0 && !text.contains("://") {
             if dev_mode() && !text.trim().is_empty() {
                 let label: String = text.trim().chars().take(24).collect();
@@ -848,6 +881,11 @@ impl Desktop {
                     paused_duration: Duration::ZERO,
                     created_at: now_secs(),
                 };
+                if was_empty {
+                    self.anim.mark_welcome_transition();
+                } else {
+                    self.anim.start_page_transition(self.page, Page::Downloads);
+                }
                 self.page = Page::Downloads;
                 self.mock_preview = Some(preview);
                 self.input.update(cx, |field, cx| field.reset(window, cx));
@@ -860,6 +898,11 @@ impl Desktop {
         if added > 0 || text.contains("://") {
             self.downloads_scroll.set_offset(Default::default());
             self.input.update(cx, |field, cx| field.reset(window, cx));
+            if was_empty {
+                self.anim.mark_welcome_transition();
+            } else {
+                self.anim.start_page_transition(self.page, Page::Downloads);
+            }
             self.page = Page::Downloads;
         }
     }
@@ -898,6 +941,7 @@ impl Desktop {
             Act::Pause => self.engine.pause(id),
             Act::Resume => self.engine.resume(id),
             Act::Redownload => {
+                self.speed_history.remove(&id);
                 let e = self.engine.clone();
                 self.rt.spawn(async move { e.redownload(id).await });
             }
@@ -907,7 +951,16 @@ impl Desktop {
                 ctx.write_to_clipboard(ClipboardItem::new_string(v.url.clone()));
                 self.toast(tr("链接已复制"), false);
             }
-            Act::ErrorInfo => self.report = v.error.as_ref().map(|e| error_report(v, e)),
+            Act::ErrorInfo => {
+                self.report = v.error.as_ref().map(|e| ErrorReport {
+                    name: v.filename.clone(),
+                    summary: e.summary(),
+                    text: error_report(v, e),
+                });
+                if self.report.is_some() {
+                    self.anim.modal_open();
+                }
+            }
         }
     }
     /// 更新器入口，按 update::Stage 推进：未在跑 → 检查；Found → 自装（不支持
