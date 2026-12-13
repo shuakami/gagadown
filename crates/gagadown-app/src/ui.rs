@@ -140,33 +140,161 @@ pub(super) fn primary(button: Stateful<Div>) -> Stateful<Div> {
     button.bg(rgb(0x1165c5)).text_color(rgb(0xffffff))
 }
 
-fn progress(v: &TaskView, p: Pal) -> Div {
-    let color = match v.status {
+fn progress_bar_ext(
+    v: &TaskView,
+    p: Pal,
+    anim: &anim::Animator,
+    height: f32,
+    pending_alpha: f32,
+) -> (Div, f32) {
+    let time = anim.time();
+    let done = v.status == Status::Completed;
+    let f = anim
+        .spring(
+            anim::AnimKey::TaskFrac(v.id),
+            if done { 1.0 } else { frac(v) },
+            20.0,
+            0.0,
+        )
+        .clamp(0.0, 1.0);
+    let done_since = anim.since_on(anim::AnimKey::TaskDone(v.id), done && !v.file_missing);
+    let col = match v.status {
         Status::Failed => p.red,
         Status::Paused => p.weak,
+        Status::Completed if v.file_missing => p.orange,
         Status::Completed => p.green,
         _ => p.accent,
     };
-    let track = div().w_full().overflow_hidden().h(px(5.)).bg(rgb(p.track));
-    if v.segments.len() > 1
-        && v.status == Status::Running
-        && let Some(total) = v.size.filter(|t| *t > 0)
-    {
-        track.relative().children(v.segments.iter().map(|s| {
-            div()
-                .absolute()
-                .h_full()
-                .left(relative(s.start as f32 / total as f32))
-                .w(relative(
-                    s.done.saturating_sub(s.start) as f32 / total as f32,
-                ))
-                .bg(rgb(color))
-        }))
-    } else {
-        track.child(div().h_full().w(relative(frac(v))).bg(rgb(color)))
+    let running = v.status == Status::Running;
+    let size_bytes = v.size.unwrap_or(0);
+    let mut segs: Vec<(f32, f32, bool)> = Vec::new();
+    if done_since.is_none() && !done && size_bytes > 0 && v.segments.len() > 1 {
+        for s in &v.segments {
+            if s.done <= s.start {
+                continue;
+            }
+            let a = (s.start as f32 / size_bytes as f32).clamp(0.0, 1.0);
+            let target_b = (s.done as f32 / size_bytes as f32).clamp(a, 1.0);
+            let b = anim
+                .spring(anim::AnimKey::TaskSeg(v.id, s.start), target_b, 20.0, a)
+                .clamp(a, 1.0);
+            segs.push((a, b, s.active));
+        }
     }
+    if running || done_since.is_some_and(|t| t < 1.2) || pending_alpha > 0.005 {
+        anim.request_frame();
+    }
+    let single_seg = v.segments.len() <= 1;
+    let track_col = p.track;
+    let accent = p.accent;
+    let green = p.green;
+    let bar = gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, w, _| {
+            let bw = f32::from(bounds.size.width);
+            let bh = f32::from(bounds.size.height);
+            if bw <= 0.0 || bh <= 0.0 {
+                return;
+            }
+            let cr = (bh * 0.5).min(3.0);
+            w.paint_quad(gpui::fill(bounds, rgb(track_col)).corner_radii(px(cr)));
+            if let Some(t) = done_since {
+                let fw = (bw * f).max(0.0);
+                if fw > 0.5 {
+                    let fill_rect = Bounds::new(bounds.origin, size(px(fw), bounds.size.height));
+                    let c = anim::blend_rgb(
+                        green,
+                        accent,
+                        anim::ease_in_out_cubic((t - 0.15) / 0.55),
+                    );
+                    w.paint_quad(gpui::fill(fill_rect, rgb(c)).corner_radii(px(cr)));
+                    let g = (t - 0.2) / 0.75;
+                    if (0.0..1.0).contains(&g) {
+                        let cx = f32::from(bounds.left()) - 40.0
+                            + anim::ease_in_out_cubic(g) * (bw + 80.0);
+                        anim::paint_glow_band(w, fill_rect, cx, 40.0, 0.6 * (1.0 - g));
+                    }
+                }
+            } else if done {
+                w.paint_quad(gpui::fill(bounds, rgb(col)).corner_radii(px(cr)));
+            } else if size_bytes == 0 {
+                if running {
+                    anim::paint_indeterminate(w, bounds, time, col, 1.0);
+                }
+            } else {
+                let mut filled: Vec<Bounds<gpui::Pixels>> = Vec::new();
+                if single_seg {
+                    let fw = bw * f;
+                    if fw > 0.5 {
+                        let rect = Bounds::new(bounds.origin, size(px(fw), bounds.size.height));
+                        w.paint_quad(gpui::fill(rect, rgb(col)).corner_radii(px(cr)));
+                        filled.push(rect);
+                    }
+                } else {
+                    let left = f32::from(bounds.left());
+                    w.with_content_mask(Some(gpui::ContentMask { bounds }), |w| {
+                        for &(a, b, active) in &segs {
+                            let x0 = left + a * bw;
+                            let x1 = (left + b * bw).max(x0 + 1.0);
+                            let rect = Bounds::new(
+                                gpui::point(px(x0), bounds.top()),
+                                size(px(x1 - x0), bounds.size.height),
+                            );
+                            let color = if active {
+                                anim::with_alpha(col, 1.0)
+                            } else {
+                                anim::with_alpha(col, 0.8)
+                            };
+                            w.paint_quad(gpui::fill(rect, color));
+                            filled.push(rect);
+                        }
+                    });
+                }
+                if running {
+                    let ph = ((time % 2.4) / 1.5) as f32;
+                    if ph < 1.0 {
+                        let half = (bw * 0.12).clamp(24.0, 60.0);
+                        let cx = f32::from(bounds.left()) - half
+                            + anim::ease_in_out_cubic(ph) * (bw * f + 2.0 * half);
+                        for fr in &filled {
+                            anim::paint_glow_band(w, *fr, cx, half, 0.3);
+                        }
+                    }
+                }
+            }
+            if pending_alpha > 0.005 {
+                anim::paint_indeterminate(w, bounds, time, accent, pending_alpha);
+            }
+        },
+    )
+    .size_full();
+    (div().w_full().h(px(height)).flex_shrink_0().child(bar), f)
 }
 
+fn progress_bar(v: &TaskView, p: Pal, anim: &anim::Animator, height: f32) -> (Div, f32) {
+    progress_bar_ext(v, p, anim, height, 0.0)
+}
+
+fn indeterminate_bar(p: Pal, anim: &anim::Animator, height: f32) -> Div {
+    let time = anim.time();
+    let track = p.track;
+    let accent = p.accent;
+    anim.request_frame();
+    div().w_full().h(px(height)).flex_shrink_0().child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| {
+                let bh = f32::from(bounds.size.height);
+                let cr = (bh * 0.5).min(3.0);
+                w.paint_quad(gpui::fill(bounds, rgb(track)).corner_radii(px(cr)));
+                anim::paint_indeterminate(w, bounds, time, accent, 1.0);
+            },
+        )
+        .size_full(),
+    )
+}
+
+#[allow(dead_code)]
 mod ic {
     pub const APP_WINDOW: &str = "\u{E5DA}";
     pub const ARROW_CLOCKWISE: &str = "\u{E036}";
@@ -292,7 +420,6 @@ fn tool(
 }
 #[derive(Clone)]
 enum RemoveTarget {
-    Task(Uuid),
     Group(Vec<Uuid>),
     Trash,
 }
@@ -335,11 +462,12 @@ fn remove_button(
 
 impl Desktop {
     fn removal_menu(&self, menu: &RemoveMenu, p: Pal, cx: &Cx) -> impl IntoElement + use<> {
+        let open_t = anim::ease_out_cubic(self.anim.animate_bool(
+            anim::AnimKey::Menu("remove-menu"),
+            true,
+            0.14,
+        ));
         let labels = match &menu.target {
-            RemoveTarget::Task(id) if self.mock_preview.as_ref().is_some_and(|m| m.id == *id) => {
-                ["移除模拟任务", "", ""]
-            }
-            RemoveTarget::Task(_) => ["只删除任务，保留文件", "文件移到系统回收站", "彻底删除文件"],
             RemoveTarget::Group(_) => [
                 "清除全部，保留文件",
                 "清除全部，文件移到回收站",
@@ -357,6 +485,8 @@ impl Desktop {
             .rounded(px(8.))
             .shadow_md()
             .occlude()
+            .opacity(open_t)
+            .mt(px((1.0 - open_t) * -4.0))
             .bg(rgb(p.panel))
             .border_1()
             .border_color(rgb(p.line))
@@ -439,8 +569,13 @@ impl Desktop {
             return;
         };
         match menu.target {
-            RemoveTarget::Task(id) => self.remove(id, mode),
             RemoveTarget::Group(ids) => {
+                if self.page == Page::Downloads
+                    && ids.len() == self.views.len()
+                    && self.handoff_fails.is_empty()
+                {
+                    self.anim.mark_welcome_transition();
+                }
                 for id in ids {
                     self.remove(id, mode);
                 }
@@ -487,26 +622,41 @@ impl Desktop {
         let root = root.flex_col();
         let title = self.title(p, popup, cx);
         if let Some(key) = popup {
-            return root.child(title).child(self.popup(key, p, cx));
-        }
-        let modal = self.dev_warning || self.report.is_some();
-        let page = if modal {
-            self.dialog(p, cx)
-        } else {
-            match self.page {
-                Page::Downloads => self.downloads(p, cx),
-                Page::Settings => self.settings(p, cx),
-                Page::Cache => self.cache_page(p, cx),
-                Page::Extension => self.extension(p, cx),
-                Page::Trash => self.trash(p, cx),
+            let out = root.child(title).child(self.popup(key, p, cx));
+            if self.anim.take_frame() {
+                window.request_animation_frame();
             }
+            return out;
+        }
+        let has_modal = self.dev_warning || self.report.is_some() || self.removing.is_some();
+        let modal_alpha = if has_modal {
+            match self.anim.modal_step() {
+                Some(a) => Some(a),
+                None => {
+                    self.dev_warning = false;
+                    self.report = None;
+                    self.removing = None;
+                    None
+                }
+            }
+        } else {
+            self.anim.modal_reset();
+            None
         };
+        let modal = modal_alpha.is_some();
+        let page = match self.page {
+            Page::Downloads => self.downloads(p, cx),
+            Page::Settings => self.settings(p, cx),
+            Page::Cache => self.cache_page(p, cx),
+            Page::Extension => self.extension(p, cx),
+            Page::Trash => self.trash(p, cx),
+        };
+        let (page_dy, page_alpha) = self.anim.page_enter();
         let welcome = self.page == Page::Downloads
             && self.views.is_empty()
-            && self.handoff_fails.is_empty()
-            && !modal;
+            && self.handoff_fails.is_empty();
         let mut main = col().flex_1().h_full();
-        if !modal && self.page == Page::Downloads {
+        if self.page == Page::Downloads {
             if let Some(v) = self
                 .views
                 .iter()
@@ -520,100 +670,118 @@ impl Desktop {
                         .filter(|v| v.status == Status::Running)
                         .max_by_key(|v| v.created_at)
                 })
+                .or_else(|| {
+                    self.views
+                        .iter()
+                        .filter(|v| v.status == Status::Paused && !v.history.is_empty())
+                        .max_by_key(|v| v.created_at)
+                })
             {
-                let sig = (
+                let last_bits = v.history.last().copied().unwrap_or_default().to_bits();
+                let (slide, grow) = self.anim.graph_slide(
                     v.id,
                     v.history.len(),
-                    v.history.last().copied().unwrap_or_default().to_bits(),
+                    last_bits,
+                    v.status == Status::Running,
                 );
-                let now = Instant::now();
-                let mut slide = 0.;
-                if let Some((id, len, last, at)) = self.graph_sample
-                    && id == v.id
-                    && len > 0
-                    && v.status == Status::Running
-                {
-                    let start = if sig != (id, len, last) { now } else { at };
-                    self.graph_sample = Some((sig.0, sig.1, sig.2, start));
-                    slide = (1. - now.duration_since(start).as_secs_f32() / 0.7)
-                        .max(0.)
-                        .powi(3);
-                    if slide > 0. {
-                        window.request_animation_frame();
-                    }
-                } else {
-                    self.graph_sample = Some((sig.0, sig.1, sig.2, now - Duration::from_secs(1)));
-                }
-                main = main.child(self.hero(v, p, cx, slide));
+                main = main.child(self.hero(v, p, cx, slide, grow));
             }
         }
         main = main.child(
             col()
-                .id(("page", if modal { 10usize } else { self.page as usize }))
+                .id(("page", self.page as usize))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .when(!modal && self.page == Page::Downloads, |d| {
+                .when(self.page == Page::Downloads, |d| {
                     d.track_scroll(&self.downloads_scroll)
                 })
-                .when(!modal && self.page == Page::Settings, |d| d.px(px(24.)))
+                .when(self.page == Page::Settings, |d| d.px(px(24.)))
                 .when(
-                    modal || !matches!(self.page, Page::Downloads | Page::Settings),
+                    !matches!(self.page, Page::Downloads | Page::Settings | Page::Cache),
                     |d| d.p(px(17.)),
                 )
                 .when(welcome, |d| d.justify_center())
-                .child(page),
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .when(welcome, |d| d.flex().flex_col().flex_1())
+                        .top(px(page_dy))
+                        .opacity(page_alpha)
+                        .child(page),
+                ),
         );
         let mut content = row()
             .gap_0()
             .flex_1()
             .min_h_0()
-            .child(self.sidebar(p, cx, modal))
+            .child(self.sidebar(p, window, cx, modal))
             .child(main);
-        if !modal
-            && self.page == Page::Downloads
-            && let Some(v) = self.views.iter().find(|v| Some(v.id) == self.selected)
+        if self.remove_menu.is_none() {
+            self.anim
+                .animate_bool(anim::AnimKey::Menu("remove-menu"), false, 0.01);
+        }
+        let detail_active = if self.page == Page::Downloads {
+            self.selected
+        } else {
+            None
+        };
+        if let Some((detail_id, detail_t)) = self.anim.detail_panel(detail_active)
+            && let Some(v) = self.views.iter().find(|v| v.id == detail_id)
         {
+            let full_w = self.detail_width.min(
+                (f32::from(window.viewport_size().width) - 480.).max(260.),
+            );
+            let cur_w = (full_w * detail_t).max(0.0);
             content = content.child(
-                col()
-                    .w(px(self.detail_width.min(
-                        (f32::from(window.viewport_size().width) - 480.).max(260.),
-                    )))
+                div()
+                    .w(px(cur_w))
                     .flex_shrink_0()
                     .h_full()
-                    .border_l_1()
-                    .border_color(rgb(p.line))
-                    .relative()
-                    .child(
-                        row()
-                            .h(px(35.))
-                            .px_3()
-                            .justify_between()
-                            .child(tr("详情"))
-                            .child(tool(cx, "close-detail", ic::X, |a, _, _| a.selected = None)),
-                    )
+                    .overflow_hidden()
+                    .opacity(detail_t)
                     .child(
                         col()
-                            .id(format!("detail-{}", v.id))
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .child(self.detail(v, p, cx)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .w(px(5.))
+                            .w(px(full_w))
+                            .flex_shrink_0()
                             .h_full()
-                            .cursor(gpui::CursorStyle::ResizeLeftRight)
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|a, _, _, _| a.resizing = true),
+                            .border_l_1()
+                            .border_color(rgb(p.line))
+                            .relative()
+                            .child(
+                                row()
+                                    .h(px(35.))
+                                    .px_3()
+                                    .justify_between()
+                                    .child(tr("详情"))
+                                    .child(tool(cx, "close-detail", ic::X, |a, _, _| {
+                                        a.selected = None
+                                    })),
+                            )
+                            .child(
+                                col()
+                                    .id(format!("detail-{}", v.id))
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .child(self.detail(v, p, cx)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .w(px(5.))
+                                    .h_full()
+                                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|a, _, _, _| a.resizing = true),
+                                    ),
                             ),
                     ),
             );
         }
-        let root = root
+        let mut root = root
             .child(title)
             .child(content)
             .child(self.footer(p))
@@ -641,6 +809,48 @@ impl Desktop {
                 gpui::MouseButton::Left,
                 cx.listener(|a, _, _, _| a.resizing = false),
             );
+        self.toasts
+            .retain(|(_, at, _, _)| at.elapsed().as_secs_f32() < 4.0);
+        if !self.toasts.is_empty() {
+            root = root.child(self.toasts_overlay(p));
+        }
+        if let Some(alpha) = modal_alpha {
+            let dismissable = !self.dev_warning;
+            let modal_w = if self.dev_warning {
+                460.
+            } else if self.report.is_some() {
+                560.
+            } else {
+                380.
+            };
+            root = root.child(
+                div()
+                    .id("modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(anim::with_alpha(0x000000, 0.40 * alpha))
+                    .occlude()
+                    .when(dismissable, |d| {
+                        d.on_click(cx.listener(|a, _, _, cx| {
+                            a.anim.modal_close();
+                            cx.notify();
+                        }))
+                    })
+                    .child(
+                        div()
+                            .id("modal-card")
+                            .w(px(modal_w))
+                            .max_w(relative(0.9))
+                            .opacity(alpha)
+                            .mt(px((1.0 - alpha) * 8.0))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(self.dialog(p, cx)),
+                    ),
+            );
+        }
         #[cfg(target_os = "linux")]
         let root = root.child(
             div()
@@ -652,6 +862,9 @@ impl Desktop {
                     w.start_window_resize(gpui::ResizeEdge::BottomRight)
                 }),
         );
+        if self.anim.take_frame() {
+            window.request_animation_frame();
+        }
         root
     }
     fn search(&self, p: Pal, cx: &Cx, big: bool) -> Div {
@@ -726,24 +939,174 @@ impl Desktop {
                 && (!self.views.is_empty() || !self.handoff_fails.is_empty())
                 && !self.dev_warning
                 && self.report.is_none()
+                && self.removing.is_none()
             {
                 title = title.child(self.search(p, cx, false).w(relative(0.42)).max_w(px(560.)));
             }
             let mut right = row().flex_1().gap_0().h_full().child(drag());
+            let stage = self.update.lock().clone();
             if matches!(
-                self.update.lock().clone(),
+                stage,
                 update::Stage::Found(..)
                     | update::Stage::Downloading(_)
                     | update::Stage::Installing
                     | update::Stage::Installed
             ) {
+                let ulabel = self.update_label();
+                let (fill_frac, installing) = match &stage {
+                    update::Stage::Found(..) => (0.0f32, false),
+                    update::Stage::Downloading(pct) => (
+                        self.anim
+                            .spring(anim::AnimKey::UpdateFill, *pct as f32 / 100.0, 12.0, 0.0)
+                            .clamp(0.0, 1.0),
+                        false,
+                    ),
+                    update::Stage::Installing => {
+                        self.anim.request_frame();
+                        (1.0, true)
+                    }
+                    update::Stage::Installed => (1.0, false),
+                    _ => (0.0, false),
+                };
+                let time = self.anim.time();
+                let accent = p.accent;
+                let pill_bg = anim::with_alpha(p.input, 0.45);
+                let label_for_paint = ulabel.clone();
                 right = right.child(
-                    button(cx, "update", self.update_label(), |a, _, _| {
-                        a.start_update()
-                    })
-                    .text_color(rgb(p.accent))
-                    .px_1()
-                    .text_size(px(11.)),
+                    row()
+                        .id("update")
+                        .relative()
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .h(px(22.))
+                        .mr_2()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(accent))
+                        .bg(pill_bg)
+                        .overflow_hidden()
+                        .hover(|s| s.opacity(0.88))
+                        .active(|s| s.opacity(0.72))
+                        .child(
+                            div()
+                                .opacity(0.)
+                                .px(px(10.))
+                                .text_size(px(11.5))
+                                .line_height(px(20.))
+                                .child(ulabel),
+                        )
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |bounds, _, w, cx| {
+                                    let bw = f32::from(bounds.size.width);
+                                    let bh = f32::from(bounds.size.height);
+                                    if bw <= 0.0 || bh <= 0.0 {
+                                        return;
+                                    }
+                                    let cr = bh * 0.5;
+                                    let font = w.text_style().font();
+                                    let text: SharedString = label_for_paint.clone().into();
+                                    let fg_run = gpui::TextRun {
+                                        len: text.len(),
+                                        font: font.clone(),
+                                        color: gpui::Hsla::from(rgb(accent)),
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    let fg_line = w.text_system().shape_line(
+                                        text.clone(),
+                                        px(11.5),
+                                        &[fg_run],
+                                        None,
+                                    );
+                                    let text_origin = gpui::point(
+                                        bounds.left() + (bounds.size.width - fg_line.width) * 0.5,
+                                        bounds.top() + px((bh - 15.0) * 0.5),
+                                    );
+                                    let cut_w = (bw * fill_frac).clamp(0.0, bw);
+                                    if cut_w > 0.5 {
+                                        let cut = Bounds::new(
+                                            bounds.origin,
+                                            size(px(cut_w), bounds.size.height),
+                                        );
+                                        w.with_content_mask(
+                                            Some(gpui::ContentMask { bounds: cut }),
+                                            |w| {
+                                                w.paint_quad(
+                                                    gpui::fill(bounds, rgb(accent))
+                                                        .corner_radii(px(cr)),
+                                                );
+                                                if installing {
+                                                    let ph = ((time % 1.8) / 1.2) as f32;
+                                                    if ph < 1.0 {
+                                                        let half = (bw * 0.25).clamp(18.0, 44.0);
+                                                        let cx_pos = f32::from(bounds.left()) - half
+                                                            + anim::ease_in_out_cubic(ph)
+                                                                * (bw + 2.0 * half);
+                                                        anim::paint_glow_band(
+                                                            w, bounds, cx_pos, half, 0.35,
+                                                        );
+                                                    }
+                                                }
+                                                let inv_run = gpui::TextRun {
+                                                    len: text.len(),
+                                                    font: font.clone(),
+                                                    color: gpui::Hsla::from(rgb(0xffffff)),
+                                                    background_color: None,
+                                                    underline: None,
+                                                    strikethrough: None,
+                                                };
+                                                let inv_line = w.text_system().shape_line(
+                                                    text.clone(),
+                                                    px(11.5),
+                                                    &[inv_run],
+                                                    None,
+                                                );
+                                                let _ = inv_line.paint(
+                                                    text_origin,
+                                                    px(15.),
+                                                    gpui::TextAlign::Left,
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        );
+                                    }
+                                    if cut_w < bw - 0.5 {
+                                        let rest = Bounds::new(
+                                            gpui::point(
+                                                bounds.left() + px(cut_w),
+                                                bounds.top(),
+                                            ),
+                                            size(px(bw - cut_w), bounds.size.height),
+                                        );
+                                        w.with_content_mask(
+                                            Some(gpui::ContentMask { bounds: rest }),
+                                            |w| {
+                                                let _ = fg_line.paint(
+                                                    text_origin,
+                                                    px(15.),
+                                                    gpui::TextAlign::Left,
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        );
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .on_click(cx.listener(|a, _, _, cx| {
+                            cx.stop_propagation();
+                            a.start_update();
+                            cx.notify();
+                        })),
                 );
             }
             title = title.child(
@@ -816,17 +1179,12 @@ impl Desktop {
         if queued > 0 {
             bar = bar.child(trf("{} 个排队", &[&queued]));
         }
-        if let Some((_, msg, bad)) = &self.toast {
-            return bar.child(
-                div()
-                    .flex_1()
-                    .truncate()
-                    .when(*bad && !busy, |d| d.text_color(rgb(p.red)))
-                    .child(msg.clone()),
-            );
-        }
         if total > 0 {
-            let f = (done as f32 / total as f32).min(1.);
+            let target = (done as f32 / total as f32).min(1.);
+            let f = self
+                .anim
+                .spring(anim::AnimKey::FooterFrac, target, 16.0, target)
+                .clamp(0.0, 1.0);
             bar = bar
                 .child(div().flex_1())
                 .child(format!("{:.0}%", f * 100.))
@@ -847,8 +1205,18 @@ impl Desktop {
         }
         bar
     }
-    fn sidebar(&self, p: Pal, cx: &Cx, modal: bool) -> Div {
+    fn sidebar(&self, p: Pal, window: &Window, cx: &Cx, modal: bool) -> Div {
+        let sidebar_h = (f32::from(window.viewport_size().height) - 36. - 22.).max(248.);
+        let target_y = match self.page {
+            Page::Downloads => 4. + 24.,
+            Page::Trash => 4. + 72.,
+            Page::Cache => 4. + 120.,
+            Page::Extension => 4. + 168.,
+            Page::Settings => sidebar_h - 4. - 24.,
+        };
+        let (ind_top, ind_h) = self.anim.nav_indicator(self.page, target_y);
         let mut bar = col()
+            .relative()
             .w(px(48.))
             .flex_shrink_0()
             .h_full()
@@ -879,6 +1247,7 @@ impl Desktop {
                 }
                 a.language_menu = false;
                 a.remove_menu = None;
+                a.anim.start_page_transition(a.page, page);
                 a.page = page;
                 if page == Page::Cache {
                     a.load_cache(None);
@@ -898,14 +1267,7 @@ impl Desktop {
             .rounded_none()
             .text_color(rgb(p.weak));
             if self.page == page {
-                item = item.text_color(rgb(p.text)).child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .h_full()
-                        .w(px(2.))
-                        .bg(rgb(p.accent)),
-                );
+                item = item.text_color(rgb(p.text));
             }
             let n = self
                 .views
@@ -930,7 +1292,15 @@ impl Desktop {
             }
             bar = bar.child(item);
         }
-        bar
+        bar.child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(ind_top))
+                .h(px(ind_h))
+                .w(px(2.))
+                .bg(rgb(p.accent)),
+        )
     }
     pub(super) fn update_label(&self) -> String {
         use update::Stage::*;
@@ -946,11 +1316,15 @@ impl Desktop {
         }
     }
 
-    fn hero(&self, v: &TaskView, p: Pal, cx: &Cx, slide: f32) -> Div {
+    fn hero(&self, v: &TaskView, p: Pal, cx: &Cx, slide: f32, grow: f32) -> Div {
         let peak = v.history.iter().copied().fold(0f32, f32::max);
+        let net = self
+            .anim
+            .spring(anim::AnimKey::TaskSpeed(v.id), v.speed as f32, 16.0, 0.0)
+            .max(0.0) as f64;
         let mut stats = row().gap_0().mt(px(12.));
         for (name, value) in [
-            ("网络", speed(v.speed)),
+            ("网络", speed(net)),
             ("峰值", speed(v.speed.max(peak as f64))),
             ("连接", format!("{} / {}", v.connections, v.target)),
         ] {
@@ -969,8 +1343,9 @@ impl Desktop {
             .eta_secs
             .map(|n| trf("剩余时间 {}", &[&dur(n)]))
             .unwrap_or_default();
+        let (bar, f) = progress_bar(v, p, &self.anim, 5.);
         let amount = if v.size.is_some() {
-            format!("{}   {:.0}%", of(v), frac(v) * 100.)
+            format!("{}   {:.0}%", of(v), f * 100.)
         } else {
             bytes(v.downloaded)
         };
@@ -993,7 +1368,7 @@ impl Desktop {
                     .child(tr(if paused { "已暂停" } else { "正在下载" }))
                     .child(p.sub(amount).text_size(px(12.))),
             )
-            .child(progress(v, p).flex_shrink_0())
+            .child(bar)
             .child(
                 row()
                     .mt_auto()
@@ -1012,67 +1387,154 @@ impl Desktop {
                     )),
             );
         let samples = v.history[v.history.len().saturating_sub(60)..].to_vec();
-        let scale = samples.iter().copied().fold(1f32, f32::max);
+        let raw_peak = samples.iter().copied().fold(1f32, f32::max);
+        let max_scale = self
+            .anim
+            .spring(
+                anim::AnimKey::GraphScale(v.id),
+                raw_peak * 1.15,
+                6.0,
+                raw_peak * 1.15,
+            )
+            .max(1.0);
         let chart = gpui::canvas(
             |_, _, _| (),
-            move |bounds, _, w, _| {
+            move |bounds, _, w, cx| {
+                let bw = f32::from(bounds.size.width);
+                let bh = f32::from(bounds.size.height);
+                if bw <= 0.0 || bh <= 0.0 || samples.is_empty() {
+                    return;
+                }
                 let step = bounds.size.width / 60.;
+                let step_f = bw / 60.0;
+                let off = 60 - samples.len();
                 let mut path = gpui::PathBuilder::stroke(px(1.6));
                 let mut area = gpui::PathBuilder::fill();
                 let mut avg = 0.;
                 let mut prev = bounds.origin;
-                for (i, &value) in samples.iter().enumerate() {
-                    let x = bounds.left() + step * ((60 - samples.len() + i) as f32 + slide);
-                    let height = bounds.size.height * (value / scale / 1.15);
-                    let last = i + 1 == samples.len();
-                    w.paint_quad(
-                        gpui::fill(
-                            Bounds::new(
-                                gpui::point(x + px(1.), bounds.bottom() - height),
-                                size((step - px(2.)).max(px(1.)), height),
-                            ),
-                            rgba((p.accent << 8) | if last { 0xcc } else { 0x80 }),
-                        )
-                        .corner_radii(px(1.)),
-                    );
-                    avg = if i == 0 {
-                        value
-                    } else {
-                        avg * 0.7 + value * 0.3
-                    };
-                    let mut pt = gpui::point(
-                        x + step * 0.5,
-                        bounds.bottom() - bounds.size.height * (avg / scale / 1.15),
-                    );
-                    if i == 0 {
-                        path.move_to(pt);
-                        area.move_to(gpui::point(pt.x, bounds.bottom()));
-                    } else {
-                        if last {
-                            pt = prev + (pt - prev) * (1. - slide);
-                        }
-                        path.line_to(pt);
-                    }
-                    area.line_to(pt);
-                    prev = pt;
-                }
-                if samples.len() > 1 {
-                    area.line_to(gpui::point(prev.x, bounds.bottom()));
-                    area.close();
-                    if let Ok(shape) = area.build() {
-                        w.paint_path(
-                            shape,
-                            gpui::linear_gradient(
-                                180.,
-                                gpui::linear_color_stop(rgba((p.green << 8) | 0x38), 0.),
-                                gpui::linear_color_stop(rgba(p.green << 8), 1.),
-                            ),
+                w.with_content_mask(Some(gpui::ContentMask { bounds }), |w| {
+                    for (i, &value) in samples.iter().enumerate() {
+                        let x = bounds.left() + step * ((off + i) as f32 + slide);
+                        let height = px((value / max_scale * bh).min(bh));
+                        let last = i + 1 == samples.len();
+                        w.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    gpui::point(x + px(1.), bounds.bottom() - height),
+                                    size((step - px(2.)).max(px(1.)), height),
+                                ),
+                                rgba((p.accent << 8) | if last { 0xcc } else { 0x80 }),
+                            )
+                            .corner_radii(px(1.)),
                         );
+                        avg = if i == 0 {
+                            value
+                        } else {
+                            avg * 0.7 + value * 0.3
+                        };
+                        let mut pt = gpui::point(
+                            x + step * 0.5,
+                            bounds.bottom() - px((avg / max_scale * bh).min(bh)),
+                        );
+                        if i == 0 {
+                            path.move_to(pt);
+                            area.move_to(gpui::point(pt.x, bounds.bottom()));
+                        } else {
+                            if last {
+                                pt = prev + (pt - prev) * grow;
+                            }
+                            path.line_to(pt);
+                        }
+                        area.line_to(pt);
+                        prev = pt;
                     }
-                    if let Ok(line) = path.build() {
-                        w.paint_path(line, rgb(p.green));
+                    if samples.len() > 1 {
+                        area.line_to(gpui::point(prev.x, bounds.bottom()));
+                        area.close();
+                        if let Ok(shape) = area.build() {
+                            w.paint_path(
+                                shape,
+                                gpui::linear_gradient(
+                                    180.,
+                                    gpui::linear_color_stop(rgba((p.green << 8) | 0x38), 0.),
+                                    gpui::linear_color_stop(rgba(p.green << 8), 1.),
+                                ),
+                            );
+                        }
+                        if let Ok(line) = path.build() {
+                            w.paint_path(line, rgb(p.green));
+                        }
                     }
-                }
+                    // Steam-style hover: highlight the bar under the pointer and show speed/age.
+                    let pos = w.mouse_position();
+                    if bounds.contains(&pos) {
+                        let idx = ((f32::from(pos.x - bounds.left()) / step_f)
+                            - slide
+                            - off as f32)
+                            .floor();
+                        if idx >= 0.0 && (idx as usize) < samples.len() {
+                            let idx = idx as usize;
+                            let bx = bounds.left() + step * ((off + idx) as f32 + slide);
+                            w.paint_quad(gpui::fill(
+                                Bounds::new(
+                                    gpui::point(bx, bounds.top()),
+                                    size(step, bounds.size.height),
+                                ),
+                                anim::with_alpha(p.accent, 0.16),
+                            ));
+                            let ago = samples.len() - 1 - idx;
+                            let tip: SharedString = if ago == 0 {
+                                speed(samples[idx] as f64)
+                            } else {
+                                trf("{} · {} 秒前", &[&speed(samples[idx] as f64), &ago])
+                            }
+                            .into();
+                            let run = gpui::TextRun {
+                                len: tip.len(),
+                                font: w.text_style().font(),
+                                color: gpui::Hsla::from(rgb(p.text)),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let line = w.text_system().shape_line(tip, px(11.5), &[run], None);
+                            let tw = f32::from(line.width) + 16.0;
+                            let th = 22.0;
+                            let left = f32::from(bounds.left());
+                            let right = left + bw;
+                            let top = f32::from(bounds.top());
+                            let bottom = top + bh;
+                            let px_x = f32::from(pos.x);
+                            let px_y = f32::from(pos.y);
+                            // Follow the mouse pointer in X and Y, flipping side near chart edges.
+                            let tx = if px_x + 12.0 + tw <= right {
+                                px_x + 12.0
+                            } else {
+                                (px_x - 12.0 - tw).clamp(left, (right - tw).max(left))
+                            };
+                            let ty = if px_y - th - 10.0 >= top {
+                                px_y - th - 10.0
+                            } else {
+                                (px_y + 14.0).clamp(top, (bottom - th).max(top))
+                            };
+                            let outer = Bounds::new(gpui::point(px(tx), px(ty)), size(px(tw), px(th)));
+                            let inner = Bounds::new(
+                                gpui::point(px(tx + 1.0), px(ty + 1.0)),
+                                size(px((tw - 2.0).max(0.0)), px((th - 2.0).max(0.0))),
+                            );
+                            w.paint_quad(gpui::fill(outer, rgb(p.line)).corner_radii(px(5.)));
+                            w.paint_quad(gpui::fill(inner, rgb(p.chrome)).corner_radii(px(4.)));
+                            let _ = line.paint(
+                                gpui::point(px(tx + 8.0), px(ty + 3.5)),
+                                px(15.),
+                                gpui::TextAlign::Left,
+                                None,
+                                w,
+                                cx,
+                            );
+                        }
+                    }
+                });
             },
         )
         .size_full();
@@ -1088,46 +1550,132 @@ impl Desktop {
             .child(left)
             .child(
                 div()
+                    .id("hero-chart")
                     .relative()
                     .flex_1()
                     .h_full()
                     .pb_3()
                     .overflow_hidden()
-                    .child(chart)
+                    .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
+                    .on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
                     .child(
-                        p.sub(speed(scale as f64))
+                        p.sub(speed((max_scale / 1.15) as f64))
                             .absolute()
                             .top_0()
                             .right_0()
                             .text_size(px(11.)),
-                    ),
+                    )
+                    .child(chart),
             )
     }
     fn downloads(&self, p: Pal, cx: &Cx) -> Div {
         let input = self.input.read(cx).content.trim().to_lowercase();
         let mut page = col().flex_shrink_0();
         if self.views.is_empty() && self.handoff_fails.is_empty() {
-            let lang = lang_options()
-                .into_iter()
+            let options = lang_options();
+            let lang = options
+                .iter()
                 .find(|(v, _)| *v == self.draft.language)
-                .unwrap()
-                .1;
-            let mut menu = col()
+                .map_or("", |(_, l)| *l);
+            let open = self.language_menu;
+            let t = self
+                .anim
+                .animate_bool(anim::AnimKey::Menu("welcome-lang"), open, 0.20);
+            let eased = anim::ease_out_cubic(t);
+            let rot = std::f32::consts::PI * eased;
+            let header = |expanded: bool| {
+                row()
+                    .id(("welcome-lang-hdr", expanded as usize))
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .w_full()
+                    .px_3()
+                    .justify_between()
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .child(div().flex_1().truncate().child(lang))
+                    .child(anim::caret_tri(rot, p.weak))
+                    .on_click(cx.listener(move |a, _, _, cx| {
+                        a.language_menu = !open;
+                        cx.notify();
+                    }))
+            };
+            let mut picker = div()
                 .absolute()
                 .top(px(16.))
                 .right(px(16.))
                 .w(px(140.))
-                .bg(rgb(p.input))
-                .rounded_md()
+                .h(px(30.))
                 .child(
-                    button(cx, "language", lang, |a, _, _| {
-                        a.language_menu = !a.language_menu
-                    })
-                    .justify_between()
-                    .child(icon(ic::CARET_DOWN, 12.)),
+                    col()
+                        .size_full()
+                        .bg(rgb(p.input))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .child(header(false)),
                 );
-            if self.language_menu {
-                menu = menu.child(self.languages(p, cx).flex_col().items_stretch());
+            if open || t > 0.001 {
+                let full_h = 39. + (options.len() as f32) * 30.;
+                let shown_h = 30. + (full_h - 30.) * eased;
+                let mut menu = col()
+                    .id("welcome-lang-menu")
+                    .w(px(140.))
+                    .h(px(shown_h))
+                    .pb_1()
+                    .overflow_hidden()
+                    .bg(rgb(p.input))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .shadow_md()
+                    .occlude()
+                    .when(open, |d| {
+                        d.on_mouse_down_out(cx.listener(|a, _, _, cx| {
+                            if a.language_menu {
+                                a.language_menu = false;
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .child(header(true))
+                    .child(div().h(px(1.)).mx_2().mb_1().flex_shrink_0().bg(rgb(p.line)));
+                for (i, (value, label)) in options.into_iter().enumerate() {
+                    menu = menu.child(
+                        row()
+                            .id(("welcome-lang-opt", i))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .mx_1()
+                            .h(px(30.))
+                            .rounded_md()
+                            .px_2()
+                            .text_size(px(12.5))
+                            .hover(|d| d.bg(rgb(p.track)))
+                            .when(self.draft.language == value, |d| {
+                                d.bg(rgb(p.panel)).text_color(rgb(if p.bg == 0xffffff {
+                                    p.accent
+                                } else {
+                                    0x73baff
+                                }))
+                            })
+                            .child(div().flex_1().truncate().child(label))
+                            .when(self.draft.language == value, |d| d.child("✓"))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.language_menu = false;
+                                app.draft.language = value;
+                                app.save_settings(cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+                picker = picker.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .child(gpui::deferred(gpui::anchored().snap_to_window().child(menu)).priority(2)),
+                );
             }
             return page
                 .relative()
@@ -1154,7 +1702,7 @@ impl Desktop {
                         .mt_3()
                         .text_size(px(11.5)),
                 )
-                .child(menu);
+                .child(picker);
         }
         let matches = |v: &&TaskView| {
             input.is_empty()
@@ -1184,23 +1732,23 @@ impl Desktop {
                     v.created_at
                 })
             });
+            let group_open = !self.collapsed[group];
+            let group_t = self
+                .anim
+                .animate_bool(anim::AnimKey::GroupOpen(group), group_open, 0.20);
+            let group_eased = anim::ease_out_cubic(group_t);
+            let caret_rot = -std::f32::consts::FRAC_PI_2 * (1.0 - group_eased);
             let mut header = row().h(px(46.)).px(px(14.)).gap_1().child(
                 row()
                     .id(("group", group))
                     .flex_1()
+                    .h_full()
                     .cursor_pointer()
                     .on_click(cx.listener(move |a, _, _, cx| {
                         a.collapsed[group] = !a.collapsed[group];
                         cx.notify();
                     }))
-                    .child(icon(
-                        if self.collapsed[group] {
-                            ic::CARET_RIGHT
-                        } else {
-                            ic::CARET_DOWN
-                        },
-                        14.,
-                    ))
+                    .child(anim::caret_tri(caret_rot, p.weak))
                     .child(tr(label))
                     .child(
                         p.sub(rows.len().to_string())
@@ -1238,11 +1786,22 @@ impl Desktop {
                 }
             }
             page = page.child(header);
-            if self.collapsed[group] {
+            if !group_open && group_t <= 0.001 {
                 continue;
             }
+            let full_h = if rows.is_empty() {
+                32.0
+            } else {
+                rows.len() as f32 * 46.0
+            };
+            let mut body = col().w_full().flex_shrink_0();
             if rows.is_empty() {
-                page = page.child(p.sub(tr("暂无")).pl(px(52.)).pb_3());
+                body = body.child(
+                    row()
+                        .h(px(32.))
+                        .pl(px(52.))
+                        .child(p.sub(tr("暂无"))),
+                );
             }
             for v in rows {
                 let id = v.id;
@@ -1281,12 +1840,14 @@ impl Desktop {
                         .tooltip(hint(label)),
                     );
                 }
-                actions = actions.child(remove_button(
-                    cx,
-                    format!("remove-{id}"),
-                    "删除",
-                    RemoveTarget::Task(id),
-                ));
+                actions = actions.child(
+                    tool(cx, format!("remove-{id}"), ic::TRASH, move |a, _, _| {
+                        a.removing = Some(id);
+                        a.remove_mode = RemoveMode::TrashFiles;
+                        a.anim.modal_open();
+                    })
+                    .tooltip(hint("删除")),
+                );
                 let (meta, color) = meta_line(v, &p);
                 let info = col()
                     .line_height(px(17.))
@@ -1327,19 +1888,53 @@ impl Desktop {
                     .gap(px(12.))
                     .child(icon(g, 24.).text_color(rgb(c)))
                     .child(info);
-                if matches!(v.status, Status::Paused | Status::Queued | Status::Running)
-                    && v.size.is_some()
-                {
-                    line = line.child(
-                        col()
-                            .w(px(160.))
-                            .gap_1()
-                            .group_hover("task", |d| d.opacity(0.))
-                            .child(p.sub(format!("{:.0}%", frac(v) * 100.)).text_right())
-                            .child(progress(v, p).h(px(4.))),
-                    );
+                let done_since = self.anim.since_on(
+                    anim::AnimKey::TaskDone(v.id),
+                    v.status == Status::Completed && !v.file_missing,
+                );
+                let active_bar = matches!(v.status, Status::Paused | Status::Queued | Status::Running)
+                    && (v.size.is_some() || v.status == Status::Running);
+                let finishing = v.status == Status::Completed
+                    && done_since.is_some_and(|t| t < 1.65);
+                if active_bar || finishing {
+                    let (bar, f) = progress_bar(v, p, &self.anim, 4.);
+                    if finishing {
+                        let t = done_since.unwrap_or(0.0);
+                        self.anim.request_frame();
+                        let label_a = anim::ease_out_cubic(t / 0.4);
+                        let fade_out = 1.0 - anim::ease_out_cubic((t - 1.3) / 0.35);
+                        line = line.child(
+                            col()
+                                .w(px(160.))
+                                .gap_1()
+                                .opacity(fade_out)
+                                .group_hover("task", |d| d.opacity(0.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_right()
+                                        .text_color(anim::with_alpha(p.green, label_a))
+                                        .child(tr("完成")),
+                                )
+                                .child(bar),
+                        );
+                    } else {
+                        let pct_label = if v.size.is_some() {
+                            format!("{:.0}%", f * 100.)
+                        } else {
+                            String::new()
+                        };
+                        line = line.child(
+                            col()
+                                .w(px(160.))
+                                .gap_1()
+                                .group_hover("task", |d| d.opacity(0.))
+                                .child(p.sub(pct_label).text_right())
+                                .child(bar),
+                        );
+                    }
                 }
-                page = page.child(
+                body = body.child(
                     line.child(
                         actions
                             .absolute()
@@ -1348,6 +1943,19 @@ impl Desktop {
                             .group_hover("task", |d| d.opacity(1.)),
                     ),
                 );
+            }
+            if group_t < 0.999 {
+                page = page.child(
+                    div()
+                        .w_full()
+                        .h(px((full_h * group_eased).max(0.0)))
+                        .opacity(group_eased)
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .child(body),
+                );
+            } else {
+                page = page.child(body);
             }
         }
         if !self.handoff_fails.is_empty() {
@@ -1389,28 +1997,7 @@ impl Desktop {
             .gap_2()
             .flex_shrink_0()
             .child(v.filename.clone())
-            .child(p.sub(meta_line(v, &p).0))
-            .child(progress(v, p))
-            .child(
-                row()
-                    .flex_wrap()
-                    .child(heading(speed(v.speed)))
-                    .child(p.sub(of(v)))
-                    .child(p.sub(format!("{}   {}/{}", tr("连接"), v.connections, v.target)))
-                    .child(p.sub(format!("{}   {}", tr("平均速度"), speed(v.avg_speed)))),
-            );
-        if !v.history.is_empty() {
-            let peak = v.history.iter().copied().fold(1.0f32, f32::max);
-            card = card.child(row().items_end().h(px(54.)).gap_px().children(
-                v.history.iter().map(|value| {
-                    div()
-                        .flex_1()
-                        .h(relative(*value / peak))
-                        .bg(rgb(p.accent))
-                        .rounded_sm()
-                }),
-            ));
-        }
+            .child(p.sub(meta_line(v, &p).0));
         let mut host = v.host.clone();
         if let Some(Some((ip, cc))) = self.geo.get(&host) {
             host.push_str(&format!("   {ip}   {}", cc.to_uppercase()));
@@ -1459,17 +2046,123 @@ impl Desktop {
         if let Some(v) = self.views.iter().find(|v| Some(v.id) == pop.task) {
             let id = v.id;
             let (g, c) = file_glyph(&v.filename, &p);
-            let meta = if let (Status::Running, Some(e)) = (v.status, v.eta_secs) {
-                trf(
-                    "{}   剩余 {}   {} 连接",
-                    &[&speed(v.speed), &dur(e), &v.connections],
-                )
+            let ok = v.status == Status::Completed && !v.file_missing;
+            let done_since = self.anim.since_on(anim::AnimKey::TaskDone(v.id), ok);
+            let pending_fade = self.anim.popup_pending_crossfade(key);
+            let (bar, f) = progress_bar_ext(v, p, &self.anim, 4., pending_fade);
+            let badge_scale = match done_since {
+                Some(t) => {
+                    if t < 0.8 {
+                        self.anim.request_frame();
+                    }
+                    anim::ease_out_back((t - 0.3) / 0.45)
+                }
+                None if ok => 1.0,
+                None => 0.0,
+            };
+            let bg_col = p.bg;
+            let green = p.green;
+            let file_icon = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(34.))
+                .flex_shrink_0()
+                .child(icon(g, 26.).text_color(rgb(c)))
+                .when(badge_scale > 0.01, |d| {
+                    d.child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |bounds, _, w, _| {
+                                let cx_pos = f32::from(bounds.right()) - 6.0;
+                                let cy_pos = f32::from(bounds.bottom()) - 6.0;
+                                let s = badge_scale.max(0.0);
+                                let outer_r = 9.0 * s;
+                                let inner_r = 7.2 * s;
+                                w.paint_quad(
+                                    gpui::fill(
+                                        Bounds::new(
+                                            gpui::point(px(cx_pos - outer_r), px(cy_pos - outer_r)),
+                                            size(px(outer_r * 2.0), px(outer_r * 2.0)),
+                                        ),
+                                        rgb(bg_col),
+                                    )
+                                    .corner_radii(px(outer_r)),
+                                );
+                                w.paint_quad(
+                                    gpui::fill(
+                                        Bounds::new(
+                                            gpui::point(px(cx_pos - inner_r), px(cy_pos - inner_r)),
+                                            size(px(inner_r * 2.0), px(inner_r * 2.0)),
+                                        ),
+                                        rgb(green),
+                                    )
+                                    .corner_radii(px(inner_r)),
+                                );
+                                let mut pb = gpui::PathBuilder::stroke(px(1.6 * s.min(1.0)));
+                                let pt = |dx: f32, dy: f32| {
+                                    gpui::point(px(cx_pos + dx * s), px(cy_pos + dy * s))
+                                };
+                                pb.move_to(pt(-3.2, 0.2));
+                                pb.line_to(pt(-1.0, 2.3));
+                                pb.line_to(pt(3.3, -2.1));
+                                if let Ok(check) = pb.build() {
+                                    w.paint_path(check, rgb(0xffffff));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                });
+            let status_row = if ok {
+                let a = done_since.map_or(1.0, |t| {
+                    if t < 0.8 {
+                        self.anim.request_frame();
+                    }
+                    anim::ease_out_cubic((t - 0.35) / 0.4)
+                });
+                let mut extra = Vec::new();
+                if let Some(fin) = v.finished_at {
+                    extra.push(trf("用时 {}", &[&dur(fin.saturating_sub(v.created_at).max(1))]));
+                }
+                if v.avg_speed > 0.0 {
+                    extra.push(trf("平均 {}", &[&speed(v.avg_speed)]));
+                }
+                row()
+                    .relative()
+                    .top(px((1.0 - a) * 6.0))
+                    .opacity(a)
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(p.green))
+                            .child(tr("下载完成")),
+                    )
+                    .child(p.sub(extra.join("   ")).flex_1().truncate().text_size(px(12.)))
             } else {
-                meta_line(v, &p).0
+                let sp = speed(
+                    self.anim
+                        .spring(anim::AnimKey::TaskSpeed(v.id), v.speed as f32, 16.0, 0.0)
+                        .max(0.0) as f64,
+                );
+                let meta = match v.status {
+                    Status::Running => match v.eta_secs {
+                        Some(e) => trf("{}   剩余 {}   {} 连接", &[&sp, &dur(e), &v.connections]),
+                        None => trf("{}   {} 连接", &[&sp, &v.connections]),
+                    },
+                    _ => meta_line(v, &p).0,
+                };
+                row()
+                    .justify_between()
+                    .child(p.sub(meta).flex_1().truncate().text_size(px(12.)))
+                    .child(p.sub(format!("{:.0}%", f * 100.)))
             };
             body = body
                 .child(
-                    row().gap_4().child(icon(g, 26.).text_color(rgb(c))).child(
+                    row().gap_3().child(file_icon).child(
                         col()
                             .flex_1()
                             .line_height(px(18.))
@@ -1485,13 +2178,8 @@ impl Desktop {
                             ),
                     ),
                 )
-                .child(progress(v, p).mt_2().h(px(4.)).flex_shrink_0())
-                .child(
-                    row()
-                        .justify_between()
-                        .child(p.sub(meta).flex_1().truncate().text_size(px(12.)))
-                        .child(p.sub(format!("{:.0}%", frac(v) * 100.))),
-                );
+                .child(bar.mt_2())
+                .child(status_row);
             actions = actions
                 .child(
                     button(cx, "show", tr("在主界面中显示"), move |a, w, cx| {
@@ -1500,7 +2188,10 @@ impl Desktop {
                             a.save_settings(cx);
                         }
                         a.report = None;
+                        a.removing = None;
                         a.remove_menu = None;
+                        a.anim.modal_reset();
+                        a.anim.start_page_transition(a.page, Page::Downloads);
                         a.page = Page::Downloads;
                         a.select(id);
                         a.dismiss_popup(key);
@@ -1568,7 +2259,9 @@ impl Desktop {
                     .child(p.sub(tr("已交给浏览器继续下载")));
                 tr("关闭")
             } else {
-                body = body.child(p.sub(tr("正在连接…")));
+                body = body
+                    .child(indeterminate_bar(p, &self.anim, 4.).mt_2())
+                    .child(p.sub(tr("正在连接…")).text_size(px(12.)));
                 if pop.task.is_none() {
                     tr("取消")
                 } else {
@@ -1590,57 +2283,333 @@ impl Desktop {
         body.child(div().flex_1()).child(actions)
     }
 
+    fn toasts_overlay(&self, p: Pal) -> Div {
+        const LIFE: f32 = 4.0;
+        let fill = if p.bg == 0xffffff { 0xffffff } else { 0x2c2c2e };
+        let mut stack = col()
+            .absolute()
+            .right(px(14.))
+            .bottom(px(30.))
+            .gap(px(8.))
+            .max_w(px(300.))
+            .items_end();
+        for &(seq, at, ref msg, bad) in self.toasts.iter().rev() {
+            let age = at.elapsed().as_secs_f32();
+            if age >= LIFE {
+                continue;
+            }
+            let a = anim::ease_out_cubic((age / 0.22).min(1.0))
+                .min(anim::ease_in_out_cubic(((LIFE - age) / 0.22).clamp(0.0, 1.0)));
+            if age < 0.25 || age > 3.2 {
+                self.anim.request_frame();
+            }
+            let slide = (1.0 - a) * 8.0;
+            let icon_col = if bad { p.red } else { p.accent };
+            let badge = gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, w, _| {
+                    let cx_pos = f32::from(bounds.left()) + f32::from(bounds.size.width) * 0.5;
+                    let cy_pos = f32::from(bounds.top()) + f32::from(bounds.size.height) * 0.5;
+                    let r = 6.5;
+                    w.paint_quad(
+                        gpui::fill(
+                            Bounds::new(
+                                gpui::point(px(cx_pos - r), px(cy_pos - r)),
+                                size(px(r * 2.0), px(r * 2.0)),
+                            ),
+                            rgb(icon_col),
+                        )
+                        .corner_radii(px(r)),
+                    );
+                    if bad {
+                        w.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    gpui::point(px(cx_pos - 0.8), px(cy_pos - 3.6)),
+                                    size(px(1.6), px(4.4)),
+                                ),
+                                rgb(0xffffff),
+                            )
+                            .corner_radii(px(0.8)),
+                        );
+                        w.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    gpui::point(px(cx_pos - 0.9), px(cy_pos + 2.0)),
+                                    size(px(1.8), px(1.8)),
+                                ),
+                                rgb(0xffffff),
+                            )
+                            .corner_radii(px(0.9)),
+                        );
+                    } else {
+                        let mut pb = gpui::PathBuilder::stroke(px(1.5));
+                        pb.move_to(gpui::point(px(cx_pos - 2.8), px(cy_pos + 0.1)));
+                        pb.line_to(gpui::point(px(cx_pos - 0.8), px(cy_pos + 2.1)));
+                        pb.line_to(gpui::point(px(cx_pos + 3.0), px(cy_pos - 2.0)));
+                        if let Ok(check) = pb.build() {
+                            w.paint_path(check, rgb(0xffffff));
+                        }
+                    }
+                },
+            )
+            .size(px(14.))
+            .flex_shrink_0();
+            stack = stack.child(
+                row()
+                    .id(("toast", seq))
+                    .relative()
+                    .top(px(slide))
+                    .opacity(a)
+                    .gap(px(7.))
+                    .px(px(11.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .bg(rgb(fill))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .shadow_md()
+                    .child(badge)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .line_height(px(17.))
+                            .text_color(rgb(p.text))
+                            .child(msg.clone()),
+                    ),
+            );
+        }
+        stack
+    }
+
     fn dialog(&self, p: Pal, cx: &Cx) -> Div {
+        let modal_fill = if p.bg == 0xffffff { 0xffffff } else { 0x252526 };
+        let frame = || {
+            col()
+                .p(px(20.))
+                .rounded(px(10.))
+                .bg(rgb(modal_fill))
+                .border_1()
+                .border_color(rgb(p.line))
+                .shadow_md()
+        };
         if self.dev_warning {
-            return p
-                .card()
-                .child(heading(tr("开发者模式已启用")))
-                .child(tr(
-                    "检测到 GAGADOWN_DEV=1，本实例显示的内容可能为模拟数据：",
-                ))
-                .child(tr("如果你不清楚这个模式的用途，请以普通模式运行。"))
+            return frame()
+                .child(heading(tr("开发者模式已启用")).text_size(px(15.)))
+                .child(
+                    div()
+                        .mt_2()
+                        .text_size(px(13.))
+                        .child(tr("检测到 GAGADOWN_DEV=1，本实例显示的内容可能为模拟数据：")),
+                )
+                .child(
+                    col()
+                        .mt_1()
+                        .gap(px(2.))
+                        .text_size(px(12.5))
+                        .text_color(rgb(p.weak))
+                        .child(tr("· 更新提示会循环演示假流程"))
+                        .child(tr("· 输入任意文本会生成假下载任务"))
+                        .child(tr("· 详细日志写入 ui-debug.log 并输出到终端")),
+                )
+                .child(
+                    div()
+                        .mt_2()
+                        .text_size(px(12.5))
+                        .text_color(rgb(p.red))
+                        .child(tr("如果你不清楚这个模式的用途，请以普通模式运行。")),
+                )
                 .child(
                     row()
-                        .child(button(
-                            cx,
-                            "normal",
-                            tr("以普通模式运行"),
-                            |app, _, cx| {
-                                if let Ok(exe) = std::env::current_exe() {
-                                    let result = std::process::Command::new(exe)
-                                        .env_remove("GAGADOWN_DEV")
-                                        .arg("--restart-after")
-                                        .arg(std::process::id().to_string())
-                                        .spawn();
-                                    match result {
-                                        Ok(_) => cx.quit(),
-                                        Err(e) => app.toast(e.to_string(), true),
+                        .mt_4()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            primary(button(
+                                cx,
+                                "normal",
+                                tr("以普通模式运行"),
+                                |app, _, cx| {
+                                    if app.anim.modal_closing() {
+                                        return;
                                     }
+                                    if let Ok(exe) = std::env::current_exe() {
+                                        let result = std::process::Command::new(exe)
+                                            .env_remove("GAGADOWN_DEV")
+                                            .arg("--restart-after")
+                                            .arg(std::process::id().to_string())
+                                            .spawn();
+                                        match result {
+                                            Ok(_) => cx.quit(),
+                                            Err(e) => app.toast(e.to_string(), true),
+                                        }
+                                    }
+                                },
+                            ))
+                            .h(px(30.))
+                            .px(px(14.))
+                            .bg(rgb(p.accent)),
+                        )
+                        .child(
+                            button(cx, "dev", tr("继续开发者模式"), |app, _, _| {
+                                if !app.anim.modal_closing() {
+                                    app.anim.modal_close();
                                 }
-                            },
-                        ))
-                        .child(primary(button(
-                            cx,
-                            "dev",
-                            tr("继续开发者模式"),
-                            |app, _, _| app.dev_warning = false,
-                        ))),
+                            })
+                            .h(px(30.))
+                            .px(px(14.)),
+                        ),
                 );
         }
         if let Some(report) = &self.report {
-            return p
-                .card()
-                .child(heading(tr("错误报告")))
-                .child(div().text_size(px(13.)).child(report.clone()))
+            return frame()
+                .child(heading(tr("错误报告")).text_size(px(15.)))
+                .child(
+                    p.sub(report.name.clone())
+                        .mt(px(2.))
+                        .text_size(px(12.))
+                        .truncate(),
+                )
+                .child(
+                    div()
+                        .mt_3()
+                        .text_size(px(13.5))
+                        .text_color(rgb(p.red))
+                        .child(report.summary.clone()),
+                )
+                .child(
+                    div()
+                        .id("error-report-scroll")
+                        .mt_2()
+                        .p_3()
+                        .max_h(px(280.))
+                        .overflow_y_scroll()
+                        .rounded(px(6.))
+                        .bg(anim::with_alpha(p.text, 0.04))
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .child(report.text.clone()),
+                )
                 .child(
                     row()
-                        .child(button(cx, "copy", tr("复制报告"), |a, _, cx| {
-                            if let Some(report) = &a.report {
-                                cx.write_to_clipboard(ClipboardItem::new_string(report.clone()));
-                            }
-                        }))
-                        .child(button(cx, "close", tr("关闭"), |a, _, _| a.report = None)),
+                        .mt_4()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            button(cx, "close", tr("关闭"), |a, _, _| {
+                                if !a.anim.modal_closing() {
+                                    a.anim.modal_close();
+                                }
+                            })
+                            .h(px(30.))
+                            .min_w(px(76.)),
+                        )
+                        .child(
+                            primary(button(cx, "copy", tr("复制报告"), |a, _, cx| {
+                                if a.anim.modal_closing() {
+                                    return;
+                                }
+                                if let Some(report) = &a.report {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        report.text.clone(),
+                                    ));
+                                    a.toast(tr("复制报告"), false);
+                                }
+                            }))
+                            .h(px(30.))
+                            .min_w(px(88.))
+                            .bg(rgb(p.accent)),
+                        ),
                 );
+        }
+        if let Some(id) = self.removing {
+            let mock_item = self.mock_preview.as_ref().is_some_and(|m| m.id == id);
+            let name = self
+                .views
+                .iter()
+                .find(|v| v.id == id)
+                .map(|v| v.filename.clone())
+                .unwrap_or_default();
+            let mut card = frame()
+                .child(heading(tr("删除任务")).text_size(px(15.)))
+                .child(p.sub(name).mt(px(2.)).text_size(px(12.)).truncate());
+            if mock_item {
+                card = card.child(
+                    p.sub(tr("开发预览任务没有真实文件，只会移除这条模拟记录。"))
+                        .mt_3()
+                        .text_size(px(12.)),
+                );
+            }
+            let mock_only = [(RemoveMode::KeepFiles, "移除模拟任务")];
+            let all_modes = [
+                (RemoveMode::KeepFiles, "只删除任务，保留文件"),
+                (RemoveMode::TrashFiles, "文件移到回收站"),
+                (RemoveMode::DeleteFiles, "彻底删除文件"),
+            ];
+            let options: &[(RemoveMode, &'static str)] =
+                if mock_item { &mock_only } else { &all_modes };
+            let mut list = col().mt_3().gap(px(2.));
+            for (i, &(mode, label)) in options.iter().enumerate() {
+                let on = mock_item || self.remove_mode == mode;
+                list = list.child(
+                    row()
+                        .id(("rm-mode", i))
+                        .h(px(34.))
+                        .px_3()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .justify_between()
+                        .text_size(px(13.))
+                        .when(on, |d| d.bg(anim::with_alpha(p.accent, 0.12)))
+                        .when(!on, |d| d.hover(|s| s.bg(anim::with_alpha(p.text, 0.06))))
+                        .child(tr(label))
+                        .when(on, |d| d.child(div().text_color(rgb(p.accent)).child("✓")))
+                        .on_click(cx.listener(move |a, _, _, cx| {
+                            if !a.anim.modal_closing() {
+                                a.remove_mode = mode;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            let danger = !mock_item && self.remove_mode == RemoveMode::DeleteFiles;
+            let ok_label = if mock_item { tr("移除预览") } else { tr("删除") };
+            return card.child(list).child(
+                row()
+                    .mt_4()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button(cx, "rm-cancel", tr("取消"), |a, _, _| {
+                            if !a.anim.modal_closing() {
+                                a.anim.modal_close();
+                            }
+                        })
+                        .h(px(30.))
+                        .min_w(px(76.)),
+                    )
+                    .child(
+                        primary(button(cx, "rm-ok", ok_label, move |a, _, cx| {
+                            if a.anim.modal_closing() {
+                                return;
+                            }
+                            if a.page == Page::Downloads
+                                && a.views.len() == 1
+                                && a.handoff_fails.is_empty()
+                            {
+                                a.anim.mark_welcome_transition();
+                            }
+                            let mode = a.remove_mode;
+                            a.remove(id, mode);
+                            a.anim.modal_close();
+                            a.refresh(cx);
+                        }))
+                        .h(px(30.))
+                        .min_w(px(76.))
+                        .bg(rgb(if danger { p.red } else { p.accent })),
+                    ),
+            );
         }
         div()
     }
@@ -1721,71 +2690,101 @@ impl Desktop {
     }
 
     fn cache_page(&self, p: Pal, cx: &Cx) -> Div {
-        let mut page = col().gap_3().flex_shrink_0().child(
+        let mut page = col().flex_shrink_0().child(
             row()
+                .h(px(46.))
+                .px(px(20.))
                 .justify_between()
-                .child(heading(tr("缓存")))
-                .child(button(cx, "refresh", tr("刷新"), |app, _, _| {
-                    app.load_cache(None)
-                })),
+                .child(heading(tr("缓存")).text_size(px(14.)))
+                .child(
+                    tool(cx, "refresh", ic::ARROW_CLOCKWISE, |app, _, _| {
+                        app.load_cache(None)
+                    })
+                    .tooltip(hint("刷新")),
+                ),
         );
-        if self.loading_cache {
-            return page.child(p.sub(tr("正在检查…")));
+        if self.loading_cache && self.cache.is_none() {
+            return page.child(p.sub(tr("正在检查…")).px(px(20.)).py_2());
         }
         if let Some(c) = &self.cache {
-            let mut summary = col().gap_2();
-            for (name, n) in [
-                ("下载中", c.active_bytes),
-                ("回收站", c.deleted_bytes),
-                ("孤儿文件", c.orphan_bytes),
-            ] {
-                summary = summary.child(
-                    row()
-                        .justify_between()
-                        .child(tr(name))
-                        .child(heading(bytes(n))),
-                );
-            }
+            let stat = |label: &'static str, value: String| {
+                col()
+                    .min_w(px(120.))
+                    .gap(px(2.))
+                    .child(p.sub(tr(label)).text_size(px(11.5)))
+                    .child(heading(value).text_size(px(16.)))
+            };
+            let mut stats = row()
+                .px(px(20.))
+                .py(px(10.))
+                .gap(px(16.))
+                .flex_wrap()
+                .child(stat("下载中", bytes(c.active_bytes)))
+                .child(stat("回收站", bytes(c.deleted_bytes)))
+                .child(stat("孤儿文件", bytes(c.orphan_bytes)));
             if let Some(n) = c.free_space {
-                summary = summary.child(p.sub(format!("{}   {}", tr("磁盘剩余"), bytes(n))));
+                stats = stats.child(stat("磁盘剩余", bytes(n)));
             }
-            page = page.child(summary).child(
-                row()
-                    .flex_wrap()
-                    .child(button(cx, "orphan", tr("清理孤儿文件"), |a, _, _| {
+            page = page.child(stats);
+            let mut actions = row().px(px(20.)).pb(px(12.)).gap_2().flex_wrap();
+            let mut has_action = false;
+            if c.orphan_bytes > 0 {
+                has_action = true;
+                actions = actions.child(
+                    primary(button(cx, "orphan", tr("清理孤儿文件"), |a, _, _| {
                         a.load_cache(Some(CacheKind::Orphan))
                     }))
-                    .child(button(
-                        cx,
-                        "trash",
-                        tr("清理回收站缓存"),
-                        |a, _, _| a.load_cache(Some(CacheKind::Deleted)),
-                    ))
-                    .child(button(
-                        cx,
-                        "missing",
-                        trf("移除文件丢失的任务 ({})", &[&c.missing_files]),
-                        |a, _, _| a.load_cache(Some(CacheKind::Active)),
-                    )),
-            );
+                    .bg(rgb(p.accent)),
+                );
+            }
+            if c.deleted_bytes > 0 {
+                has_action = true;
+                actions = actions.child(button(
+                    cx,
+                    "trash",
+                    tr("清理回收站缓存"),
+                    |a, _, _| a.load_cache(Some(CacheKind::Deleted)),
+                ));
+            }
+            if c.missing_files > 0 {
+                has_action = true;
+                actions = actions.child(button(
+                    cx,
+                    "missing",
+                    trf("移除文件丢失的任务 ({})", &[&c.missing_files]),
+                    |a, _, _| a.load_cache(Some(CacheKind::Active)),
+                ));
+            }
+            if has_action {
+                page = page.child(actions);
+            }
             for (i, item) in c.items.iter().enumerate() {
                 let path = item.path.clone();
-                let label = match item.kind {
-                    CacheKind::Active => "下载中",
-                    CacheKind::Deleted => "回收站",
-                    CacheKind::Orphan => "孤儿",
+                let (label, color) = match item.kind {
+                    CacheKind::Active => ("下载中", p.accent),
+                    CacheKind::Deleted => ("回收站", p.orange),
+                    CacheKind::Orphan => ("孤儿", p.red),
                 };
                 page = page.child(
                     row()
-                        .child(p.sub(tr(label)))
-                        .child(div().flex_1().truncate().child(path.display().to_string()))
-                        .child(p.sub(bytes(item.bytes)))
-                        .child(button(
-                            cx,
-                            ("reveal", i),
-                            tr("打开所在文件夹"),
-                            move |a, _, _| a.reveal(&path),
-                        )),
+                        .id(("cache-item", i))
+                        .h(px(26.))
+                        .px(px(20.))
+                        .gap_0()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(p.tint)))
+                        .text_size(px(12.))
+                        .child(div().w(px(60.)).flex_shrink_0().text_color(rgb(color)).child(tr(label)))
+                        .child(div().w(px(90.)).flex_shrink_0().text_color(rgb(p.text)).child(bytes(item.bytes)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(p.weak))
+                                .child(item.path.display().to_string()),
+                        )
+                        .on_click(cx.listener(move |a, _, _, _| a.reveal(&path))),
                 );
             }
         }
@@ -1801,20 +2800,40 @@ impl Desktop {
             .child(p.sub(tr("安装插件之后，下载就放心交给 GaGaDown 吧！")));
         let mut tabs = row().border_b_1().border_color(rgb(p.line));
         for (i, b) in self.browsers.iter().enumerate() {
+            let t = self
+                .anim
+                .animate_bool(anim::AnimKey::ExtTab(i), i == self.browser_tab, 0.18);
+            let fg = anim::blend_rgb(p.text, p.weak, t);
             tabs = tabs.child(
                 row()
                     .id(("tab", i))
+                    .relative()
                     .cursor_pointer()
                     .px_2()
                     .h(px(38.))
-                    .text_color(rgb(p.weak))
-                    .when(i == self.browser_tab, |d| {
-                        d.border_b_2()
-                            .border_color(rgb(p.text))
-                            .text_color(rgb(p.text))
-                    })
+                    .rounded_md()
+                    .hover(|d| d.bg(rgb(p.tint)))
+                    .text_color(rgb(fg))
                     .child(browser_logo(b, 16.))
                     .child(b.name)
+                    .when(t > 0.01, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .h(px(2.))
+                                        .w(relative(anim::ease_out_cubic(t)))
+                                        .opacity(t)
+                                        .bg(rgb(p.text)),
+                                ),
+                        )
+                    })
                     .on_click(cx.listener(move |a, _, _, cx| {
                         a.browser_tab = i;
                         cx.notify();

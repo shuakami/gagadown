@@ -98,6 +98,7 @@ fn setting(p: Pal, label: &'static str, desc: impl Into<SharedString>, height: f
 
 fn toggle(
     p: Pal,
+    anim: &anim::Animator,
     cx: &Context<Desktop>,
     label: &'static str,
     desc: &'static str,
@@ -106,17 +107,20 @@ fn toggle(
     change: fn(&mut Settings),
 ) -> Div {
     let off = if p.bg == 0xffffff { 0xc8c8cc } else { 0x48484a };
+    let t = anim::ease_out_cubic(anim.animate_bool(anim::AnimKey::Toggle(label), on, 0.16));
+    let track = anim::blend_rgb(p.accent, off, t);
+    let knob_x = 3. + 14. * t;
     let switch = row()
         .id(label)
         .relative()
         .w(px(34.))
         .h(px(20.))
         .rounded_full()
-        .bg(rgb(if on { p.accent } else { off }))
+        .bg(rgb(track))
         .child(
             div()
                 .absolute()
-                .left(px(if on { 17. } else { 3. }))
+                .left(px(knob_x))
                 .top(px(3.))
                 .size(px(14.))
                 .rounded_full()
@@ -150,56 +154,74 @@ impl Desktop {
     ) -> Div {
         let label = choices.iter().find(|(v, _)| *v == current).map_or("", |(_, s)| *s);
         let open = self.controls.menu == Some(id);
+        let t = self.anim.animate_bool(anim::AnimKey::Menu(id), open, 0.20);
+        let eased = anim::ease_out_cubic(t);
+        let rot = std::f32::consts::PI * eased;
         let header = |expanded: bool| {
             row()
                 .id((id, if expanded { N + 1 } else { N }))
-                .h(px(30.))
+                .h(px(28.))
+                .flex_shrink_0()
                 .w_full()
                 .px_3()
                 .justify_between()
                 .cursor_pointer()
                 .text_size(px(12.5))
                 .child(div().flex_1().truncate().child(label))
-                .child(div().text_color(rgb(p.weak)).child(if expanded { "▴" } else { "▾" }))
+                .child(anim::caret_tri(rot, p.weak))
                 .on_click(cx.listener(move |a, _, w, cx| {
                     w.blur(cx);
-                    a.controls.menu = if expanded { None } else { Some(id) };
+                    a.controls.menu = if open { None } else { Some(id) };
                     cx.notify();
                 }))
         };
-        let mut base = col()
+        let mut base = div()
             .relative()
             .w(px(width))
             .h(px(30.))
-            .bg(rgb(p.input))
-            .rounded(px(8.))
-            .child(header(false));
-        if open {
+            .child(
+                col()
+                    .size_full()
+                    .bg(rgb(p.input))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .child(header(false)),
+            );
+        if open || t > 0.001 {
+            let full_h = 39. + (N as f32) * 30.;
+            let shown_h = 30. + (full_h - 30.) * eased;
             let mut menu = col()
                 .id(format!("settings-menu-{id}"))
                 .w(px(width))
+                .h(px(shown_h))
                 .pb_1()
+                .overflow_hidden()
                 .bg(rgb(p.input))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(p.line))
                 .shadow_md()
                 .occlude()
-                .on_scroll(cx.listener(|a, _, _, cx| {
-                    a.controls.menu = None;
-                    cx.notify();
-                }))
-                .on_mouse_down_out(cx.listener(move |a, _, _, cx| {
-                    if a.controls.menu == Some(id) {
+                .when(open, |d| {
+                    d.on_scroll(cx.listener(|a, _, _, cx| {
                         a.controls.menu = None;
                         cx.notify();
-                    }
-                }))
-                .child(header(true));
+                    }))
+                    .on_mouse_down_out(cx.listener(move |a, _, _, cx| {
+                        if a.controls.menu == Some(id) {
+                            a.controls.menu = None;
+                            cx.notify();
+                        }
+                    }))
+                })
+                .child(header(true))
+                .child(div().h(px(1.)).mx_2().mb_1().flex_shrink_0().bg(rgb(p.line)));
             for (index, (value, text)) in choices.into_iter().enumerate() {
                 menu = menu.child(
                     row()
                         .id((id, index))
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .mx_1()
                         .h(px(30.))
@@ -263,24 +285,6 @@ impl Desktop {
                 Err(e) => self.toast(e.to_string(), true),
             }
         }
-    }
-
-    pub(super) fn languages(&self, p: Pal, cx: &Context<Self>) -> Div {
-        let mut choices = row().flex_wrap();
-        for (i, (value, label)) in lang_options().into_iter().enumerate() {
-            choices = choices.child(
-                button(cx, ("lang", i), label, move |app, _, cx| {
-                    app.language_menu = false;
-                    app.draft.language = value;
-                    app.save_settings(cx);
-                })
-                .when(self.draft.language == value, |b| {
-                    b.bg(rgb(p.tint))
-                        .text_color(rgb(if p.bg == 0xffffff { p.accent } else { 0x73baff }))
-                }),
-            );
-        }
-        choices
     }
 
     fn pick_folder(&self, cache: bool) {
@@ -451,7 +455,7 @@ impl Desktop {
         }
         macro_rules! switch {
             ($label:literal, $desc:literal, $enabled:expr, $($key:ident).+) => {
-                toggle(p, cx, $label, $desc, self.draft.$($key).+, $enabled, |s| s.$($key).+ = !s.$($key).+)
+                toggle(p, &self.anim, cx, $label, $desc, self.draft.$($key).+, $enabled, |s| s.$($key).+ = !s.$($key).+)
             };
         }
         let general = vec![
