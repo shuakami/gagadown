@@ -20,6 +20,7 @@ impl Desktop {
         } else {
             self.bounds = Some(window.window_bounds());
             self.main = None;
+            self.finish_number(true, cx);
             if self.dirty.is_some() {
                 self.save_settings(cx);
             }

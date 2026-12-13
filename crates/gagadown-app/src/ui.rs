@@ -698,13 +698,13 @@ impl Desktop {
                 if modal {
                     return;
                 }
+                a.finish_number(true, cx);
                 if a.dirty.is_some() {
                     a.save_settings(cx);
                 }
                 if a.page == Page::Settings && page != Page::Settings {
                     a.controls = Default::default();
                     a.fields.clear();
-                    a.invalid_fields.clear();
                 }
                 a.language_menu = false;
                 a.page = page;
@@ -1314,6 +1314,7 @@ impl Desktop {
             actions = actions
                 .child(
                     button(cx, "show", tr("在主界面中显示"), move |a, w, cx| {
+                        a.finish_number(true, cx);
                         if a.dirty.is_some() {
                             a.save_settings(cx);
                         }

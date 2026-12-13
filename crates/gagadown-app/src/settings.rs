@@ -6,7 +6,26 @@ use ui::{button, col, heading, row};
 pub(super) struct Controls {
     menu: Option<&'static str>,
     drag: Option<Drag>,
-    editing: Option<&'static str>,
+    editing: Option<NumberEdit>,
+}
+
+struct NumberEdit {
+    label: &'static str,
+    field: Entity<TextInput>,
+    range: std::ops::RangeInclusive<u64>,
+    set: fn(&mut Settings, u64),
+}
+
+impl NumberEdit {
+    fn value(&self, cx: &App) -> Option<u64> {
+        self.field
+            .read(cx)
+            .content
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| self.range.contains(n))
+    }
 }
 
 struct Drag {
@@ -38,8 +57,6 @@ impl Desktop {
             .saturating_add_signed((dx * step).round() as i64)
             .clamp(*drag.range.start(), *drag.range.end());
         (drag.set)(&mut self.draft, value);
-        self.fields.remove(drag.label);
-        self.invalid_fields.remove(drag.label);
         self.dirty = Some(Instant::now());
         cx.notify();
     }
@@ -218,23 +235,14 @@ impl Desktop {
     pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
         self.dirty = None;
         let previous = self.engine.settings();
-        let requested_initial = self.draft.initial_connections;
         let result = self.engine.set_settings(self.draft.clone());
         self.draft = self.engine.settings();
         if let Err(e) = result {
             // Rebuild editors from the settings the engine actually accepted.
             self.fields.clear();
-            self.invalid_fields.clear();
             self.controls = Controls::default();
             self.toast(e.to_string(), true);
             return;
-        }
-        if self.draft.initial_connections != requested_initial {
-            // Recreate the field with the value capped by the engine.
-            self.fields.remove("初始连接数");
-            if self.controls.editing == Some("初始连接数") {
-                self.controls.editing = None;
-            }
         }
         if previous.launch_at_login != self.draft.launch_at_login {
             win::set_autostart(self.draft.launch_at_login);
@@ -295,7 +303,7 @@ impl Desktop {
         cx: &mut Context<Self>,
         label: &'static str,
         value: String,
-        apply: impl Fn(&mut Settings, &str) -> bool + 'static,
+        apply: impl Fn(&mut Settings, &str) + 'static,
     ) -> Entity<TextInput> {
         self.fields
             .entry(label)
@@ -309,12 +317,8 @@ impl Desktop {
                 });
                 cx.subscribe(&field, move |app, field, _: &input::Edited, cx| {
                     let field = field.read(cx);
-                    if apply(&mut app.draft, &field.content) {
-                        app.invalid_fields.remove(label);
-                        app.dirty = Some(Instant::now());
-                    } else {
-                        app.invalid_fields.insert(label);
-                    }
+                    apply(&mut app.draft, &field.content);
+                    app.dirty = Some(Instant::now());
                     cx.notify();
                 })
                 .detach();
@@ -335,10 +339,11 @@ impl Desktop {
         set: fn(&mut Settings, u64),
     ) -> Div {
         let height = if desc.is_empty() { 52. } else { 56. };
-        if self.controls.editing == Some(label)
-            && let Some(field) = self.fields.get(label).cloned()
+        if let Some(editor) = &self.controls.editing
+            && editor.label == label
         {
-            let invalid = self.invalid_fields.contains(label);
+            let invalid = editor.value(cx).is_none();
+            let field = editor.field.clone();
             let edit = row()
                 .w(px(100.))
                 .h(px(30.))
@@ -350,18 +355,20 @@ impl Desktop {
                 .child(field)
                 .id(label)
                 .on_mouse_down_out(cx.listener(move |a, _, _, cx| {
-                    if a.controls.editing == Some(label) {
-                        a.end_edit(label, cx);
-                    }
+                    a.finish_number(true, cx);
                 }))
                 .on_key_down(cx.listener(move |a, e: &gpui::KeyDownEvent, w, cx| {
-                    if e.keystroke.key == "enter" && a.invalid_fields.contains(label) {
+                    let key = e.keystroke.key.as_str();
+                    if !matches!(key, "enter" | "escape" | "tab") {
                         return;
                     }
-                    if matches!(e.keystroke.key.as_str(), "enter" | "escape" | "tab") {
-                        a.end_edit(label, cx);
-                        w.blur(cx);
+                    if let Some(editor) = &a.controls.editing
+                        && (editor.field.read(cx).composing() || (key == "enter" && editor.value(cx).is_none()))
+                    {
+                        return;
                     }
+                    a.finish_number(key != "escape", cx);
+                    w.blur(cx);
                 }));
             return setting(p, label, tr(desc), height, row().child(edit).child(p.sub(suffix)));
         }
@@ -408,16 +415,13 @@ impl Desktop {
                     if d.label != label || d.moved {
                         return;
                     }
-                    a.controls.editing = Some(label);
-                    let field = a.field(cx, label, value.to_string(), move |s, text| {
-                        let Ok(n) = text.trim().parse::<u64>() else {
-                            return false;
-                        };
-                        if !d.range.contains(&n) {
-                            return false;
-                        }
-                        set(s, n);
-                        true
+                    let field = cx.new(|cx| TextInput::new(value.to_string(), "", cx));
+                    cx.observe(&field, |_, _, cx| cx.notify()).detach();
+                    a.controls.editing = Some(NumberEdit {
+                        label,
+                        field: field.clone(),
+                        range: d.range,
+                        set,
                     });
                     field.update(cx, |field, cx| field.begin_edit(w, cx));
                     cx.notify();
@@ -426,10 +430,15 @@ impl Desktop {
         setting(p, label, tr(desc), height, control)
     }
 
-    fn end_edit(&mut self, label: &'static str, cx: &mut Context<Self>) {
-        self.controls.editing = None;
-        self.fields.remove(label);
-        self.invalid_fields.remove(label);
+    // Never stage a valid prefix of an unfinished number for autosave.
+    pub(super) fn finish_number(&mut self, commit: bool, cx: &mut Context<Self>) {
+        let Some(editor) = self.controls.editing.take() else {
+            return;
+        };
+        if commit && let Some(n) = editor.value(cx) {
+            (editor.set)(&mut self.draft, n);
+            self.dirty = Some(Instant::now());
+        }
         cx.notify();
     }
 
@@ -541,11 +550,9 @@ impl Desktop {
         ]);
         let proxies = self.field(cx, "代理地址", self.draft.proxy.proxies.join("\n"), |s, text| {
             s.proxy.proxies = text.split_whitespace().map(str::to_owned).collect();
-            true
         });
         let agent = self.field(cx, "User-Agent", self.draft.user_agent.clone(), |s, text| {
             s.user_agent = text.to_string();
-            true
         });
         let found = self.engine.detected_proxies();
         let network = vec![
