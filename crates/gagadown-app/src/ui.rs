@@ -73,18 +73,6 @@ impl Pal {
             .text_color(rgb(self.weak))
             .child(label.into())
     }
-    pub fn field(self, field: &Entity<TextInput>) -> Div {
-        row()
-            .min_w_0()
-            .flex_1()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(self.line))
-            .bg(rgb(self.panel))
-            .child(field.clone())
-    }
 }
 
 pub(super) fn col() -> Div {
@@ -274,7 +262,7 @@ fn browser_logo(browser: &Browser, sz: f32) -> impl IntoElement {
     )
     .size(px(sz))
 }
-fn logo(sz: f32) -> impl IntoElement {
+pub(super) fn logo(sz: f32) -> impl IntoElement {
     static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
     gpui::img(
         LOGO.get_or_init(|| {
@@ -403,7 +391,11 @@ impl Desktop {
                 .when(!modal && self.page == Page::Downloads, |d| {
                     d.track_scroll(&self.downloads_scroll)
                 })
-                .when(modal || self.page != Page::Downloads, |d| d.p(px(17.)))
+                .when(!modal && self.page == Page::Settings, |d| d.px(px(24.)))
+                .when(
+                    modal || !matches!(self.page, Page::Downloads | Page::Settings),
+                    |d| d.p(px(17.)),
+                )
                 .when(welcome, |d| d.justify_center())
                 .child(page),
         );
@@ -461,6 +453,7 @@ impl Desktop {
             .child(content)
             .child(self.footer(p))
             .on_mouse_move(cx.listener(|a, e: &gpui::MouseMoveEvent, w, cx| {
+                a.drag_setting(e, cx);
                 if a.resizing {
                     if e.pressed_button == Some(gpui::MouseButton::Left) {
                         a.detail_width =
@@ -709,6 +702,7 @@ impl Desktop {
                     a.save_settings(cx);
                 }
                 if a.page == Page::Settings && page != Page::Settings {
+                    a.controls = Default::default();
                     a.fields.clear();
                     a.invalid_fields.clear();
                 }
