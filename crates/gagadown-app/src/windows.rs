@@ -13,6 +13,42 @@ impl Render for Root {
     }
 }
 
+// HWND_TOP alone can leave a background process behind the foreground app.
+// Cross into the topmost band and immediately leave it without activating.
+#[cfg(windows)]
+fn raise_popup_once(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return;
+    };
+    for after in [HWND_TOPMOST, HWND_NOTOPMOST] {
+        // SAFETY: the borrowed HWND belongs to this live GPUI window.
+        let ok = unsafe {
+            SetWindowPos(
+                raw.hwnd.get() as _,
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+        };
+        if ok == 0 {
+            tracing::warn!(
+                "Could not change download window order: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 impl Desktop {
     pub(super) fn closing(&mut self, popup: Option<Uuid>, window: &Window, cx: &mut Context<Self>) {
         if let Some(key) = popup {
@@ -20,6 +56,7 @@ impl Desktop {
         } else {
             self.bounds = Some(window.window_bounds());
             self.main = None;
+            self.remove_menu = None;
             self.finish_number(true, cx);
             if self.dirty.is_some() {
                 self.save_settings(cx);
@@ -86,6 +123,8 @@ impl Desktop {
                 if let Some(key) = popup {
                     if let Some(pop) = app.popups.iter_mut().find(|p| p.key == key) {
                         pop.window = Some(handle);
+                        #[cfg(windows)]
+                        raise_popup_once(window);
                     } else {
                         window.remove_window();
                     }

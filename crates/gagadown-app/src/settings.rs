@@ -666,7 +666,7 @@ impl Desktop {
         let links = row()
             .gap(px(12.))
             .child(link(p, cx, "data", tr("打开数据目录"), |a, _| {
-                open_path(a.engine.data_dir())
+                a.open_path(a.engine.data_dir())
             }))
             .child(link(p, cx, "repo", "GitHub", |_, cx| {
                 cx.open_url("https://github.com/shuakami/gagadown")

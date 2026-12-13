@@ -289,7 +289,174 @@ fn tool(
         .p_0()
         .bg(rgba(0))
 }
+#[derive(Clone)]
+enum RemoveTarget {
+    Task(Uuid),
+    Group(Vec<Uuid>),
+    Trash,
+}
+
+pub(super) struct RemoveMenu {
+    target: RemoveTarget,
+    position: gpui::Point<gpui::Pixels>,
+    focus: gpui::FocusHandle,
+    confirming: bool,
+}
+
+fn remove_button(
+    cx: &Cx,
+    id: impl Into<ElementId>,
+    label: &'static str,
+    target: RemoveTarget,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .cursor_pointer()
+        .size(px(26.))
+        .justify_center()
+        .rounded_md()
+        .hover(|d| d.bg(rgba(0x88888826)))
+        .child(icon(ic::TRASH, 16.))
+        .tooltip(hint(label))
+        .on_click(cx.listener(move |a, e: &gpui::ClickEvent, w, cx| {
+            cx.stop_propagation();
+            let focus = cx.focus_handle();
+            w.focus(&focus, cx);
+            a.remove_menu = Some(RemoveMenu {
+                target: target.clone(),
+                position: e.position() + gpui::point(px(10.), px(13.)),
+                focus,
+                confirming: false,
+            });
+            cx.notify();
+        }))
+}
+
 impl Desktop {
+    fn removal_menu(&self, menu: &RemoveMenu, p: Pal, cx: &Cx) -> impl IntoElement + use<> {
+        let labels = match &menu.target {
+            RemoveTarget::Task(id) if self.mock_preview.as_ref().is_some_and(|m| m.id == *id) => {
+                ["移除模拟任务", "", ""]
+            }
+            RemoveTarget::Task(_) => ["只删除任务，保留文件", "文件移到系统回收站", "彻底删除文件"],
+            RemoveTarget::Group(_) => [
+                "清除全部，保留文件",
+                "清除全部，文件移到回收站",
+                "清除全部并彻底删除文件",
+            ],
+            RemoveTarget::Trash => ["只清空记录，保留文件", "文件移到系统回收站", "彻底删除文件"],
+        };
+        let width = if tr(labels[0]).is_ascii() { 280. } else { 198. };
+        let mut list = col()
+            .id("remove-menu")
+            .track_focus(&menu.focus)
+            .w(px(width))
+            .p_1()
+            .gap_px()
+            .rounded(px(8.))
+            .shadow_md()
+            .occlude()
+            .bg(rgb(p.panel))
+            .border_1()
+            .border_color(rgb(p.line))
+            .on_mouse_down_out(cx.listener(|a, _, _, cx| {
+                a.remove_menu = None;
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|a, e: &gpui::KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    a.remove_menu = None;
+                    cx.notify();
+                }
+            }));
+        if menu.confirming {
+            list = list.child(p.sub(tr(labels[2])).px_2().py_1()).child(
+                row()
+                    .justify_end()
+                    .child(button(cx, "cancel", tr("取消"), |a, _, _| {
+                        a.remove_menu = None
+                    }))
+                    .child(
+                        button(cx, "delete-confirm", tr("彻底删除"), |a, _, cx| {
+                            a.apply_removal(RemoveMode::DeleteFiles, cx)
+                        })
+                        .text_color(rgb(p.red)),
+                    ),
+            );
+        } else {
+            for (i, (label, mode)) in labels
+                .into_iter()
+                .zip([
+                    RemoveMode::KeepFiles,
+                    RemoveMode::TrashFiles,
+                    RemoveMode::DeleteFiles,
+                ])
+                .enumerate()
+            {
+                if label.is_empty() {
+                    continue;
+                }
+                list = list.child(
+                    row()
+                        .id(("remove-mode", i))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px(px(10.))
+                        .h(px(30.))
+                        .text_size(px(12.5))
+                        .hover(|s| s.bg(rgb(p.track)))
+                        .when(mode == RemoveMode::DeleteFiles, |s| {
+                            s.text_color(rgb(p.red))
+                        })
+                        .child(tr(label))
+                        .on_click(cx.listener(move |a, _, _, cx| {
+                            cx.stop_propagation();
+                            if mode == RemoveMode::DeleteFiles {
+                                if let Some(menu) = a.remove_menu.as_mut() {
+                                    menu.confirming = true;
+                                }
+                                cx.notify();
+                            } else {
+                                a.apply_removal(mode, cx);
+                            }
+                        })),
+                );
+            }
+        }
+        gpui::deferred(
+            gpui::anchored()
+                .anchor(gpui::Anchor::TopRight)
+                .position(menu.position)
+                .snap_to_window()
+                .child(list),
+        )
+        .priority(3)
+    }
+
+    fn apply_removal(&mut self, mode: RemoveMode, cx: &mut Cx) {
+        let Some(menu) = self.remove_menu.take() else {
+            return;
+        };
+        match menu.target {
+            RemoveTarget::Task(id) => self.remove(id, mode),
+            RemoveTarget::Group(ids) => {
+                for id in ids {
+                    self.remove(id, mode);
+                }
+            }
+            RemoveTarget::Trash => {
+                let engine = self.engine.clone();
+                let tx = self.tx.clone();
+                self.rt.spawn_blocking(move || {
+                    engine.clear_deleted(mode);
+                    let _ = tx.try_send(Signal::Refresh);
+                });
+            }
+        }
+        self.refresh(cx);
+        cx.notify();
+    }
+
     pub(super) fn render(&mut self, popup: Option<Uuid>, window: &mut Window, cx: &mut Cx) -> Div {
         let p = Pal::new(window, self.accent);
         tracing::trace!(target:"gagadown_ui",popup=popup.is_some(),tasks=self.views.len(),"render");
@@ -321,10 +488,7 @@ impl Desktop {
         if let Some(key) = popup {
             return root.child(title).child(self.popup(key, p, cx));
         }
-        let modal = self.dev_warning
-            || self.report.is_some()
-            || !self.remove_ids.is_empty()
-            || self.empty_trash;
+        let modal = self.dev_warning || self.report.is_some();
         let page = if modal {
             self.dialog(p, cx)
         } else {
@@ -452,6 +616,14 @@ impl Desktop {
             .child(title)
             .child(content)
             .child(self.footer(p))
+            .when_some(self.remove_menu.as_ref(), |d, menu| {
+                d.child(self.removal_menu(menu, p, cx))
+            })
+            .on_scroll(cx.listener(|a, _, _, cx| {
+                if a.remove_menu.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(|a, e: &gpui::MouseMoveEvent, w, cx| {
                 a.drag_setting(e, cx);
                 if a.resizing {
@@ -553,8 +725,6 @@ impl Desktop {
                 && (!self.views.is_empty() || !self.handoff_fails.is_empty())
                 && !self.dev_warning
                 && self.report.is_none()
-                && self.remove_ids.is_empty()
-                && !self.empty_trash
             {
                 title = title.child(self.search(p, cx, false).w(relative(0.42)).max_w(px(560.)));
             }
@@ -707,6 +877,7 @@ impl Desktop {
                     a.fields.clear();
                 }
                 a.language_menu = false;
+                a.remove_menu = None;
                 a.page = page;
                 if page == Page::Cache {
                     a.load_cache(None);
@@ -1057,9 +1228,12 @@ impl Desktop {
                             }));
                     }
                     let ids: Vec<_> = rows.iter().map(|v| v.id).collect();
-                    header = header.child(tool(cx, ("clear", group), ic::TRASH, move |a, _, _| {
-                        a.remove_ids = ids.clone()
-                    }));
+                    header = header.child(remove_button(
+                        cx,
+                        ("clear", group),
+                        "清除全部",
+                        RemoveTarget::Group(ids),
+                    ));
                 }
             }
             page = page.child(header);
@@ -1082,7 +1256,7 @@ impl Desktop {
                 if v.error.is_some() {
                     buttons.push(("错误详情", Act::ErrorInfo));
                 }
-                buttons.push(("删除", Act::Remove));
+
                 for (label, action) in buttons {
                     actions = actions.child(
                         tool(
@@ -1093,7 +1267,7 @@ impl Desktop {
                                 Act::Resume | Act::Open => ic::PLAY,
                                 Act::Reveal => ic::FOLDER_OPEN,
                                 Act::Redownload => ic::ARROW_CLOCKWISE,
-                                Act::Remove => ic::TRASH,
+
                                 _ => ic::INFO,
                             },
                             move |a, _, cx| {
@@ -1106,6 +1280,12 @@ impl Desktop {
                         .tooltip(hint(label)),
                     );
                 }
+                actions = actions.child(remove_button(
+                    cx,
+                    format!("remove-{id}"),
+                    "删除",
+                    RemoveTarget::Task(id),
+                ));
                 let (meta, color) = meta_line(v, &p);
                 let info = col()
                     .line_height(px(17.))
@@ -1319,8 +1499,7 @@ impl Desktop {
                             a.save_settings(cx);
                         }
                         a.report = None;
-                        a.remove_ids.clear();
-                        a.empty_trash = false;
+                        a.remove_menu = None;
                         a.page = Page::Downloads;
                         a.select(id);
                         a.dismiss_popup(key);
@@ -1462,67 +1641,23 @@ impl Desktop {
                         .child(button(cx, "close", tr("关闭"), |a, _, _| a.report = None)),
                 );
         }
-        let mut card = p.card().child(heading(if self.empty_trash {
-            tr("清空回收站")
-        } else {
-            tr("删除任务")
-        }));
-        for v in self
-            .views
-            .iter()
-            .filter(|v| self.remove_ids.contains(&v.id))
-            .take(5)
-        {
-            card = card.child(p.sub(v.filename.clone()).truncate());
-        }
-        for (i, (mode, label)) in [
-            (RemoveMode::KeepFiles, "只删除任务，保留文件"),
-            (RemoveMode::TrashFiles, "文件移到系统回收站"),
-            (RemoveMode::DeleteFiles, "彻底删除文件"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let choice = button(cx, ("mode", i), tr(label), move |a, _, _| {
-                a.remove_mode = mode
-            });
-            card = card.child(choice.when(mode == self.remove_mode, |s| {
-                s.bg(rgb(p.tint)).text_color(rgb(p.accent))
-            }));
-        }
-        card.child(
-            row()
-                .justify_end()
-                .child(button(cx, "cancel", tr("取消"), |a, _, _| {
-                    a.empty_trash = false;
-                    a.remove_ids.clear();
-                }))
-                .child(
-                    button(cx, "remove", tr("删除"), |a, _, cx| {
-                        let mode = a.remove_mode;
-                        if a.empty_trash {
-                            a.engine.clear_deleted(mode);
-                            a.empty_trash = false;
-                        }
-                        for id in std::mem::take(&mut a.remove_ids) {
-                            a.remove(id, mode);
-                        }
-                        a.remove_mode = RemoveMode::TrashFiles;
-                        a.refresh(cx);
-                    })
-                    .text_color(rgb(p.red)),
-                ),
-        )
+        div()
     }
 
     fn trash(&self, p: Pal, cx: &Cx) -> Div {
         let mut page = col().gap_3().flex_shrink_0().child(
             row()
-                .justify_between()
                 .child(heading(tr("回收站")))
-                .child(button(cx, "empty", tr("清空回收站"), |a, _, _| {
-                    a.empty_trash = true
-                })),
+                .child(p.sub(self.deleted.len().to_string()))
+                .child(div().flex_1())
+                .when(!self.deleted.is_empty(), |d| {
+                    d.child(remove_button(
+                        cx,
+                        "empty",
+                        "清空回收站",
+                        RemoveTarget::Trash,
+                    ))
+                }),
         );
         if self.deleted.is_empty() {
             return page.child(p.sub(tr("回收站是空的")));
@@ -1648,7 +1783,7 @@ impl Desktop {
                             cx,
                             ("reveal", i),
                             tr("打开所在文件夹"),
-                            move |_, _, _| reveal(&path),
+                            move |a, _, _| a.reveal(&path),
                         )),
                 );
             }

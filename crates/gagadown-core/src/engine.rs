@@ -843,8 +843,15 @@ impl Engine {
                 if self.inner.tasks.read().iter().any(|t| t.rec.lock().path.as_ref() == Some(&p)) {
                     continue;
                 }
-                if mode == RemoveMode::DeleteFiles || trash::delete(&p).is_err() {
-                    let _ = std::fs::remove_file(&p);
+                // Never escalate a failed recycle request to permanent deletion.
+                let result = match mode {
+                    RemoveMode::TrashFiles => trash::delete(&p).map_err(|e| e.to_string()),
+                    RemoveMode::DeleteFiles => std::fs::remove_file(&p).map_err(|e| e.to_string()),
+                    RemoveMode::KeepFiles => continue,
+                };
+                if let Err(error) = result {
+                    self.inner.notify(trf("删除失败: {0}", &[&error]));
+                    return;
                 }
             }
         }

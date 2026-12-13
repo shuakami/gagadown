@@ -58,7 +58,6 @@ enum Act {
     Open,
     Reveal,
     CopyLink,
-    Remove,
     ErrorInfo,
 }
 
@@ -456,37 +455,7 @@ fn unpack_extension(data: &Path) -> std::io::Result<std::path::PathBuf> {
     Ok(root)
 }
 
-fn open_path(p: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let f: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
-        let n = std::ptr::null();
-        unsafe { ShellExecuteW(std::ptr::null_mut(), n, f.as_ptr(), n, n, SW_SHOWNORMAL) };
-    }
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
-}
-
-fn reveal(p: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        if p.exists() {
-            let _ = std::process::Command::new("explorer")
-                .raw_arg(format!("/select,\"{}\"", p.display()))
-                .spawn();
-        } else if let Some(d) = p.parent() {
-            open_path(d);
-        }
-    }
-    #[cfg(not(windows))]
-    if let Some(d) = if p.is_dir() { Some(p) } else { p.parent() } {
-        open_path(d);
-    }
-}
+mod shell;
 
 fn frac(v: &TaskView) -> f32 {
     match (v.status, v.size) {
@@ -546,6 +515,7 @@ enum Signal {
     Show,
     Quit,
     Refresh,
+    OpenFailed(std::io::Error),
     Cache(CacheReport),
     Folder(bool, std::path::PathBuf),
     Geo(String, Option<(String, String)>),
@@ -581,9 +551,7 @@ struct Desktop {
     mock_preview: Option<MockDownloadPreview>,
     dev_warning: bool,
     report: Option<String>,
-    remove_ids: Vec<Uuid>,
-    empty_trash: bool,
-    remove_mode: RemoveMode,
+    remove_menu: Option<ui::RemoveMenu>,
     toast: Option<(Instant, String, bool)>,
     browsers: Vec<Browser>,
     ext_guide: Option<ExtGuide>,
@@ -652,9 +620,7 @@ impl Desktop {
             mock_preview: None,
             dev_warning: dev_mode(),
             report: None,
-            remove_ids: Vec::new(),
-            empty_trash: false,
-            remove_mode: RemoveMode::TrashFiles,
+            remove_menu: None,
             toast: None,
             browsers: browsers(),
             ext_guide: None,
@@ -837,7 +803,7 @@ impl Desktop {
             }
             None => {
                 ctx.write_to_clipboard(ClipboardItem::new_string(dir.display().to_string()));
-                open_path(&dir);
+                self.open_path(&dir);
                 self.toast(tr("插件文件夹路径已复制"), false);
             }
         }
@@ -902,7 +868,6 @@ impl Desktop {
         let id = v.id;
         if self.mock_preview.as_ref().is_some_and(|preview| preview.id == id) {
             match a {
-                Act::Remove => self.remove_ids = vec![id],
                 Act::Pause => {
                     if let Some(preview) = self.mock_preview.as_mut() {
                         preview.paused_at = Some(Instant::now());
@@ -936,13 +901,12 @@ impl Desktop {
                 let e = self.engine.clone();
                 self.rt.spawn(async move { e.redownload(id).await });
             }
-            Act::Open => open_path(v.path.as_deref().unwrap_or(&v.dir)),
-            Act::Reveal => reveal(v.path.as_deref().unwrap_or(&v.dir)),
+            Act::Open => self.open_path(v.path.as_deref().unwrap_or(&v.dir)),
+            Act::Reveal => self.reveal(v.path.as_deref().unwrap_or(&v.dir)),
             Act::CopyLink => {
                 ctx.write_to_clipboard(ClipboardItem::new_string(v.url.clone()));
                 self.toast(tr("链接已复制"), false);
             }
-            Act::Remove => self.remove_ids = vec![id],
             Act::ErrorInfo => self.report = v.error.as_ref().map(|e| error_report(v, e)),
         }
     }
@@ -961,7 +925,7 @@ impl Desktop {
                     let e = self.engine.clone();
                     self.rt.spawn(async move { update::apply(&st, &e, tag, url).await });
                 } else {
-                    open_path(Path::new(&url));
+                    self.open_path(Path::new(&url));
                     *self.update.lock() = update::Stage::Idle;
                 }
             }
@@ -1140,6 +1104,12 @@ fn main() {
                             }
                             Signal::Show => app.show_main(cx),
                             Signal::Refresh => {}
+                            Signal::OpenFailed(error) => {
+                                app.toast(trf("打开失败：{}", &[&error]), true);
+                                if app.main.is_none() {
+                                    app.show_main(cx);
+                                }
+                            }
                             Signal::Cache(report) => {
                                 app.cache = Some(report);
                                 app.loading_cache = false;

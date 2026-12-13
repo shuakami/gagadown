@@ -80,6 +80,7 @@ fn en(zh: &'static str) -> &'static str {
         "已请求 {} 打开插件商店页面" => "Asked {0} to open the extension store page",
         "打开 {} 失败：{}，请复制下方商店地址手动打开" => "Failed to open {0}: {1}. Copy the store URL below and open it manually",
         "解压插件失败：{}" => "Failed to extract the extension: {0}",
+        "打开失败：{}" => "Could not open: {0}",
         "打开 {} 失败：{}" => "Failed to open {0}: {1}",
         "插件文件夹路径已复制" => "Extension folder path copied",
         "已在列表中：{}" => "Already in the list: {0}",
