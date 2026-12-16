@@ -1052,14 +1052,23 @@ fn main() {
                 .and_then(|v| v.get("api_port")?.as_u64())
                 .unwrap_or(18765);
             let url = format!("http://127.0.0.1:{port}/api/show");
-            let _ = rt.block_on(async {
-                reqwest::Client::new()
+            let shown = rt.block_on(async {
+                let token = gagadown_core::secure_state::load_or_create_api_token().ok()?;
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .ok()?
                     .post(url)
+                    .header("x-gagadown-token", token)
                     .timeout(Duration::from_secs(3))
                     .send()
                     .await
+                    .ok()?
+                    .error_for_status()
+                    .ok()
             });
-            std::process::exit(0);
+            std::process::exit(if shown.is_some() { 0 } else { 1 });
         }
         Err(e) => {
             let _ = rfd::MessageDialog::new()
