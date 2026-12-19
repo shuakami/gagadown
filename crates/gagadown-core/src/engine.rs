@@ -88,6 +88,12 @@ struct State {
     deleted: Vec<DeletedRecord>,
 }
 
+// Only the running updater owns these downloads. On Windows the installer
+// can terminate the app before the final task status reaches disk.
+fn is_installer(source: &str, dir: &Path, updates: &Path) -> bool {
+    source == "updater" && dir == updates
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheKind {
     Active,
@@ -285,9 +291,12 @@ impl Engine {
         let hosts: HashMap<String, HostStat> = read_json(&data_dir.join("hosts.json")).unwrap_or_default();
         let routes = RouteManager::new(settings.proxy.clone())?;
         *routes.hosts.lock() = hosts;
+        let updates = data_dir.join("updates");
         let tasks = state
             .tasks
             .into_iter()
+            // Older versions persisted in-flight installers as ordinary downloads.
+            .filter(|r| !is_installer(&r.source, &r.dir, &updates))
             .map(|mut r| {
                 if r.status == Status::Running {
                     r.status = Status::Queued;
@@ -507,7 +516,11 @@ impl Engine {
     }
 
     pub fn save(&self) -> DlResult<()> {
-        let tasks: Vec<TaskRecord> = self.inner.tasks.read().iter().map(|t| t.persistable()).collect();
+        let updates = self.data_dir().join("updates");
+        let tasks: Vec<TaskRecord> = self.inner.tasks.read().iter()
+            .map(|t| t.persistable())
+            .filter(|r| !is_installer(&r.source, &r.dir, &updates))
+            .collect();
         let deleted = self.inner.deleted.lock().clone();
         let st = State { tasks, deleted };
         let plain = serde_json::to_vec(&st).map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))?;
@@ -577,8 +590,14 @@ impl Engine {
         };
 
         let tasks = self.inner.tasks.read().clone();
+        let updates = self.data_dir().join("updates");
+        let installer = req.source.as_deref() == Some("updater")
+            && req.dir.as_deref() == Some(updates.as_path());
         for t in &tasks {
             let mut r = t.rec.lock();
+            if installer != is_installer(&r.source, &r.dir, &updates) {
+                continue;
+            }
             if r.spec.url == url && r.status != Status::Completed {
                 if matches!(r.status, Status::Failed | Status::Paused) {
                     r.spec = spec.clone();
@@ -588,9 +607,12 @@ impl Engine {
                 return Ok(AddOutcome { id: r.id, existed: true, refreshed: false, filename: r.filename.clone() });
             }
         }
-        if req.allow_refresh && !filename.is_empty() {
+        if req.allow_refresh && !installer && !filename.is_empty() {
             for t in &tasks {
                 let mut r = t.rec.lock();
+                if is_installer(&r.source, &r.dir, &updates) {
+                    continue;
+                }
                 let stuck = r.status == Status::Failed || r.status == Status::Paused;
                 let same_size = match (r.size, size) {
                     (Some(a), Some(b)) => a == b,

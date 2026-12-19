@@ -2393,14 +2393,14 @@ impl Desktop {
     }
 
     fn dialog(&self, p: Pal, cx: &Cx) -> Div {
-        let modal_fill = if !p.dark { 0xffffff } else { 0x252526 };
+        let modal_fill = if !p.dark { 0xffffff } else { 0x252525 };
         let frame = || {
             col()
                 .p(px(20.))
                 .rounded(px(10.))
                 .bg(rgb(modal_fill))
                 .border_1()
-                .border_color(rgb(p.line))
+                .border_color(rgba(if p.dark { 0xffffff04 } else { 0x00000004 }))
                 .shadow_md()
         };
         if self.dev_warning {

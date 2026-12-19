@@ -66,17 +66,17 @@ impl Desktop {
 pub(super) fn palette(mut p: Pal) -> Pal {
     if !p.dark {
         p.panel = 0xfafafa;
-        p.line = 0xf3f3f4;
-        p.input = 0xf1f1f2;
-        p.text = 0x202023;
-        p.weak = 0x73737a;
+        p.line = 0xf3f3f3;
+        p.input = 0xf1f1f1;
+        p.text = 0x202020;
+        p.weak = 0x737373;
     } else {
-        p.bg = 0x19191b;
-        p.panel = 0x212123;
-        p.line = 0x272729;
-        p.input = 0x2b2b2e;
-        p.text = 0xf1f1f3;
-        p.weak = 0xa1a1a8;
+        p.bg = 0x191919;
+        p.panel = 0x212121;
+        p.line = 0x272727;
+        p.input = 0x2b2b2b;
+        p.text = 0xf1f1f1;
+        p.weak = 0xa1a1a1;
     }
     p
 }
@@ -91,7 +91,7 @@ fn control(p: Pal, d: Stateful<Div>) -> Stateful<Div> {
         .bg(rgb(p.input))
         .border_1()
         .border_color(control_border(p))
-        .text_color(rgb(if !p.dark { 0x38383d } else { 0xdddddf }))
+        .text_color(rgb(if !p.dark { 0x383838 } else { 0xdddddd }))
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
 }
@@ -111,7 +111,7 @@ fn group(p: Pal, title: &'static str, items: Vec<Div>) -> Div {
         .rounded(px(11.))
         .bg(rgb(p.panel))
         .border_1()
-        .border_color(rgb(if !p.dark { 0xf6f6f6 } else { 0x242426 }))
+        .border_color(rgb(if !p.dark { 0xf6f6f6 } else { 0x242424 }))
         .flex_shrink_0();
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
@@ -155,9 +155,9 @@ fn toggle(
     enabled: bool,
     change: fn(&mut Settings),
 ) -> Div {
-    let off = if !p.dark { 0xd9d9dd } else { 0x505054 };
+    let off = if !p.dark { 0xd9d9d9 } else { 0x505050 };
     let t = anim.animate_bool(anim::AnimKey::Toggle(label), on, 0.14);
-    let track = anim::blend_rgb(0x626bdf, off, t);
+    let track = anim::blend_rgb(if p.dark { 0xe0e0e0 } else { 0x333333 }, off, t);
     let knob_x = 2. + 15. * t;
     let switch = row()
         .id(label)
@@ -174,7 +174,7 @@ fn toggle(
                 .size(px(16.))
                 .shadow_sm()
                 .rounded_full()
-                .bg(rgb(0xffffff)),
+                .bg(rgb(anim::blend_rgb(if p.dark { 0x222222 } else { 0xffffff }, 0xffffff, t))),
         );
     let switch = if enabled {
         switch
@@ -360,7 +360,7 @@ impl Desktop {
                 .rounded_md()
                 .bg(rgb(p.input))
                 .border_1()
-                .border_color(rgb(if invalid { p.red } else { 0x848ae3 }))
+                .border_color(rgb(if invalid { p.red } else { 0x888888 }))
                 .child(field)
                 .id(label)
                 .on_mouse_down_out(cx.listener(move |a, _, _, cx| {
@@ -744,9 +744,10 @@ fn link(
     div()
         .id(id)
         .cursor_pointer()
-        .text_color(rgb(if !p.dark { p.accent } else { 0x73baff }))
+        .text_color(rgb(p.text))
+        .underline()
         .text_size(px(12.5))
-        .hover(|d| d.underline())
+        .hover(|d| d.opacity(0.78))
         .on_click(cx.listener(move |a, _, _, cx| action(a, cx)))
         .child(label)
 }

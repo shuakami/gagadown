@@ -52,13 +52,13 @@ impl Desktop {
 
     fn remove_choices(&self, p: Pal, cx: &Cx) -> Div {
         let dark = p.dark;
-        let edge = rgba(if dark { 0xffffff0e } else { 0x0000000c });
+        let edge = rgba(if dark { 0xffffff04 } else { 0x00000004 });
         let mut list = col()
             .mt(px(17.))
             .rounded(px(10.))
             .border_1()
             .border_color(edge)
-            .bg(rgb(if dark { 0x222224 } else { 0xfafafa }));
+            .bg(rgb(if dark { 0x222222 } else { 0xfafafa }));
         for (i, (mode, label, glyph)) in MODES.into_iter().enumerate() {
             if i != 0 {
                 list = list.child(div().mx(px(13.)).h(px(1.)).bg(edge));
@@ -68,12 +68,12 @@ impl Desktop {
             let accent = if danger {
                 if dark { 0xff827a } else { 0xc23830 }
             } else {
-                0x6973ed
+                if dark { 0xe0e0e0 } else { 0x333333 }
             };
             let t = self
                 .anim
                 .animate_bool(anim::AnimKey::RemoveChoice(i), selected, 0.12);
-            let edge = if dark { 0x646469 } else { 0xc7c7cc };
+            let edge = if dark { 0x505050 } else { 0xbcbcbc };
             let radio = row()
                 .size(px(15.))
                 .justify_center()
@@ -81,7 +81,7 @@ impl Desktop {
                 .border_1()
                 .border_color(rgb(anim::blend_rgb(accent, edge, t)))
                 .bg(anim::with_alpha(accent, t))
-                .child(div().size(px(7. * t)).rounded_full().bg(rgb(0xffffff)));
+                .child(div().size(px(7. * t)).rounded_full().bg(rgb(if dark { 0x222222 } else { 0xffffff })));
             list = list.child(
                 row()
                     .id(("rm-mode", i))
@@ -126,9 +126,9 @@ impl Desktop {
         };
         let permanent = mode == RemoveMode::DeleteFiles;
         let (surface, text, muted, secondary, edge) = if !p.dark {
-            (0xffffff, 0x1c1c1e, 0x68686d, 0xf2f2f3, 0x0000000a)
+            (0xffffff, 0x1c1c1c, 0x686868, 0xf2f2f2, 0x00000004)
         } else {
-            (0x1c1c1e, 0xf7f7f8, 0xa3a3a8, 0x262628, 0xffffff0e)
+            (0x1c1c1c, 0xf7f7f7, 0xa3a3a3, 0x262626, 0xffffff04)
         };
         let pill = |d: Stateful<Div>| {
             d.h(px(32.))
@@ -173,8 +173,8 @@ impl Desktop {
             .px(px(14.))
             .rounded_full()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(0xffffff))
-            .bg(rgb(if permanent { 0xc73b37 } else { 0x5964d9 })),
+            .text_color(rgb(if permanent { 0xffffff } else { surface }))
+            .bg(rgb(if permanent { 0xc73b37 } else { text })),
         );
         col()
             .p(px(22.))
