@@ -544,6 +544,9 @@ struct Desktop {
     handoff_fails: Vec<Handoff>,
     views: Vec<TaskView>,
     loading_views: bool,
+    checking_files: bool,
+    checked_files_at: Option<Instant>,
+    missing_files: HashMap<Uuid, std::path::PathBuf>,
     refresh_pending: bool,
     deleted: Vec<DeletedRecord>,
     page: Page,
@@ -570,7 +573,7 @@ struct Desktop {
     toasts: Vec<(u64, Instant, String, bool)>,
     toast_seq: u64,
     toast_scheduled: u64,
-    browsers: Vec<Browser>,
+    browsers: std::cell::LazyCell<Vec<Browser>>,
     ext_guide: Option<ExtGuide>,
     update: update::State,
     api_error: Arc<Mutex<Option<String>>>,
@@ -623,6 +626,9 @@ impl Desktop {
             handoff_fails: Vec::new(),
             views: Vec::new(),
             loading_views: false,
+            checking_files: false,
+            checked_files_at: None,
+            missing_files: HashMap::new(),
             refresh_pending: false,
             deleted: Vec::new(),
             page: Page::Downloads,
@@ -648,7 +654,7 @@ impl Desktop {
             toasts: Vec::new(),
             toast_seq: 0,
             toast_scheduled: 0,
-            browsers: browsers(),
+            browsers: std::cell::LazyCell::new(browsers),
             ext_guide: None,
             cache: None,
             loading_cache: false,
@@ -658,6 +664,12 @@ impl Desktop {
             speed_history: HashMap::new(),
             accent: win::accent().unwrap_or(0x007acc),
         }
+    }
+
+    fn snapshot(engine: &Engine) -> Vec<TaskView> {
+        let mut views = engine.progress_views(120);
+        views.sort_by_key(|v| std::cmp::Reverse(v.finished_at.unwrap_or(v.created_at)));
+        views
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -676,15 +688,10 @@ impl Desktop {
             return;
         }
         self.anim.sync_preferences(cx);
-        // Building views checks completed paths, which can be on a slow disk
-        // or a network share. Keep at most one read in flight.
+        // Keep only one progress snapshot in flight.
         self.loading_views = true;
         let engine = self.engine.clone();
-        let read = self.rt.spawn_blocking(move || {
-            let mut views = engine.views(120);
-            views.sort_by_key(|v| std::cmp::Reverse(v.finished_at.unwrap_or(v.created_at)));
-            views
-        });
+        let read = self.rt.spawn_blocking(move || Self::snapshot(&engine));
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |app, cx| {
@@ -702,10 +709,37 @@ impl Desktop {
     }
 
     fn apply_views(&mut self, mut views: Vec<TaskView>, cx: &mut Context<Self>) {
+        if !self.checking_files
+            && self.checked_files_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+            && views.iter().any(|v| v.status == Status::Completed)
+        {
+            let paths: Vec<_> = views.iter()
+                .filter(|v| v.status == Status::Completed)
+                .filter_map(|v| Some((v.id, v.path.clone()?)))
+                .collect();
+            self.checking_files = true;
+            let check = self.rt.spawn_blocking(move || {
+                paths.into_iter().filter(|(_, path)| !path.exists()).collect::<HashMap<_, _>>()
+            });
+            cx.spawn(async move |this, cx| {
+                let result = check.await;
+                let _ = this.update(cx, |app, cx| {
+                    app.checking_files = false;
+                    app.checked_files_at = Some(Instant::now());
+                    if let Ok(missing) = result && missing != app.missing_files {
+                        app.missing_files = missing;
+                        app.refresh(cx);
+                    }
+                });
+            }).detach();
+        }
         if let Some(mock) = &self.mock_preview {
             views.insert(0, mock.view(Instant::now()));
         }
         for v in &mut views {
+            if v.status == Status::Completed && !self.missing_files.is_empty() {
+                v.file_missing = v.path.as_ref().is_none_or(|p| self.missing_files.get(&v.id) == Some(p));
+            }
             if !v.history.is_empty() {
                 self.speed_history.insert(v.id, v.history.clone());
             } else if v.status == Status::Paused
@@ -1127,6 +1161,15 @@ fn main() {
     });
     let app_engine = engine.clone();
     let engine_dir = engine.data_dir().to_owned();
+    // Build the first list while GPUI initializes its renderer and fonts.
+    // Never wait for it on the window thread.
+    let (initial_tx, initial_rx) = std::sync::mpsc::channel();
+    if !silent {
+        let source = engine.clone();
+        rt.spawn_blocking(move || {
+            let _ = initial_tx.send(Desktop::snapshot(&source));
+        });
+    }
     application(&st).with_quit_mode(QuitMode::Explicit).run(move |cx| {
         for (name, bytes) in [
             ("Inter", include_bytes!("../../../assets/Inter.ttf").as_slice()),
@@ -1146,6 +1189,9 @@ fn main() {
         let model = cx.new(|cx| Desktop::new(app_engine, api_error, tx, cx));
         model.update(cx, |app, cx| {
             if !silent || app.tray.is_none() {
+                if let Ok(views) = initial_rx.try_recv() {
+                    app.apply_views(views, cx);
+                }
                 app.show_main(cx);
             }
             app.refresh(cx);

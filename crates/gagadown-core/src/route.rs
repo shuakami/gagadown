@@ -220,18 +220,16 @@ impl RouteManager {
                     return Ok((r, info));
                 }
             }
-            if let Some(r) = self.cached_route(&host) {
-                match probe(&r.client, spec, url, ua, timeout).await {
-                    Ok(mut info) => {
-                        info.route = r.name.clone();
-                        return Ok((r, info));
-                    }
-                    Err(e) if !e.kind.route_related() && e.kind != ErrorKind::Auth => return Err(e),
-                    Err(_) => self.forget(&host),
-                }
-            }
         }
-        let routes = self.ordered(exclude);
+        // A previously fast route may now stall. Give it the first attempt
+        // but keep the same hedge deadline and never retry it twice.
+        let mut routes = self.ordered(exclude);
+        if exclude.is_none()
+            && let Some(cached) = self.cached_route(&host)
+            && let Some(index) = routes.iter().position(|r| Arc::ptr_eq(r, &cached))
+        {
+            routes[..=index].rotate_right(1);
+        }
         if routes.is_empty() {
             return Err(DlError::new(ErrorKind::Network, tr("没有可用线路（仅代理模式但未配置或探测到代理）")));
         }
@@ -240,11 +238,8 @@ impl RouteManager {
         let mut next = 0usize;
         let mut errors: Vec<(String, DlError)> = Vec::new();
         let launch = |r: Arc<Route>| {
-            let spec = spec.clone();
-            let url = url.to_string();
-            let ua = ua.to_string();
             async move {
-                let res = probe(&r.client, &spec, &url, &ua, timeout).await;
+                let res = probe(&r.client, spec, url, ua, timeout).await;
                 (r, res)
             }
         };
@@ -265,6 +260,11 @@ impl RouteManager {
                         }
                         Err(e) => {
                             tracing::debug!("route {} failed: {e}", r.name);
+                            if !e.kind.route_related() && e.kind != ErrorKind::Auth && next == 1 && exclude.is_none()
+                                && self.cached_route(&host).is_some_and(|prev| Arc::ptr_eq(&prev, &r))
+                            {
+                                return Err(e);
+                            }
                             errors.push((r.name.clone(), e));
                             if next < routes.len() {
                                 pending.push(launch(routes[next].clone()));

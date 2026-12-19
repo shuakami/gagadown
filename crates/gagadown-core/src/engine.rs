@@ -135,6 +135,8 @@ pub struct Inner {
     pub conn_budget: Arc<Semaphore>,
     budget_size: Mutex<usize>,
     dirty: AtomicBool,
+    slot_available: tokio::sync::Notify,
+    shutting_down: AtomicBool,
     pub notices: Mutex<VecDeque<Notice>>,
     popups: Mutex<VecDeque<PopupEvent>>,
     waker: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -320,6 +322,8 @@ impl Engine {
             deleted: Mutex::new(state.deleted),
             routes,
             dirty: AtomicBool::new(false),
+            slot_available: tokio::sync::Notify::new(),
+            shutting_down: AtomicBool::new(false),
             notices: Mutex::new(VecDeque::new()),
             popups: Mutex::new(VecDeque::new()),
             waker: RwLock::new(None),
@@ -443,7 +447,16 @@ impl Engine {
             let mut tick = tokio::time::interval(Duration::from_millis(400));
             let mut n: u64 = 0;
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = eng.inner.slot_available.notified() => {
+                        if eng.inner.shutting_down.load(Ordering::Acquire) {
+                            break;
+                        }
+                        eng.schedule();
+                        continue;
+                    }
+                    _ = tick.tick() => {}
+                }
                 n += 1;
                 eng.schedule();
                 if n % 5 == 0 {
@@ -460,6 +473,7 @@ impl Engine {
     }
 
     fn schedule(&self) {
+        if self.inner.shutting_down.load(Ordering::Acquire) { return; }
         let max = self.inner.settings.read().max_concurrent_tasks;
         let now = now_secs();
         let tasks = self.inner.tasks.read().clone();
@@ -509,6 +523,10 @@ impl Engine {
             let started = std::time::Instant::now();
             let res = download::run(inner.clone(), e.clone(), s.clone()).await;
             inner.finish(&e, &s, res, started);
+            inner.slot_available.notify_one();
+            if let Some(wake) = inner.waker.read().clone() {
+                wake();
+            }
         });
         if let Some(h) = run.as_mut() {
             h.join = Some(join);
@@ -918,6 +936,8 @@ impl Engine {
     }
 
     pub async fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
+        self.inner.slot_available.notify_one();
         let tasks = self.inner.tasks.read().clone();
         let mut joins = Vec::new();
         for t in &tasks {
@@ -938,9 +958,20 @@ impl Engine {
 
     // ---- views ----
 
+    pub fn view(&self, id: Uuid, seg_detail: usize) -> Option<TaskView> {
+        self.inner.find(id).map(|t| view_of(&t, seg_detail, true))
+    }
+
     pub fn views(&self, seg_detail: usize) -> Vec<TaskView> {
         let tasks = self.inner.tasks.read().clone();
-        tasks.iter().map(|t| view_of(t, seg_detail)).collect()
+        tasks.iter().map(|t| view_of(t, seg_detail, true)).collect()
+    }
+
+    /// Snapshot for the desktop. The caller checks completed files separately
+    /// so a disconnected volume cannot delay live progress or the first frame.
+    pub fn progress_views(&self, seg_detail: usize) -> Vec<TaskView> {
+        let tasks = self.inner.tasks.read().clone();
+        tasks.iter().map(|t| view_of(t, seg_detail, false)).collect()
     }
 
     pub fn deleted(&self) -> Vec<DeletedRecord> {
@@ -1062,9 +1093,9 @@ fn allocated_bytes(m: &std::fs::Metadata) -> u64 {
     m.len()
 }
 
-fn view_of(t: &Arc<TaskEntry>, seg_detail: usize) -> TaskView {
-    let r = t.rec.lock().clone();
+pub(crate) fn view_of(t: &Arc<TaskEntry>, seg_detail: usize, check_path: bool) -> TaskView {
     let sh = t.shared();
+    let r = t.rec.lock();
     let mut v = TaskView {
         id: r.id,
         filename: if r.filename.is_empty() { r.spec.url.clone() } else { r.filename.clone() },
@@ -1089,7 +1120,7 @@ fn view_of(t: &Arc<TaskEntry>, seg_detail: usize) -> TaskView {
         created_at: r.created_at,
         finished_at: r.finished_at,
         next_retry_at: r.next_retry_at,
-        file_missing: r.status == Status::Completed && r.path.as_ref().map(|p| !p.exists()).unwrap_or(true),
+        file_missing: false,
         ranges: r.ranges,
         avg_speed: if r.elapsed_secs > 0.5 { r.downloaded as f64 / r.elapsed_secs } else { 0.0 },
         log: r.log.clone(),
@@ -1109,6 +1140,10 @@ fn view_of(t: &Arc<TaskEntry>, seg_detail: usize) -> TaskView {
             }
         }
     }
+    drop(r);
+    // Filesystem calls can block on disconnected shares. Never hold the
+    // task lock while checking a path.
+    v.file_missing = v.status == Status::Completed && v.path.as_ref().is_none_or(|p| check_path && !p.exists());
     if let Some(sh) = sh {
         v.phase = Some(Phase::from_u8(sh.phase.load(Ordering::Relaxed)));
         v.speed = sh.speed();

@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use super::*;
 #[cfg(windows)]
 pub mod win {
@@ -203,28 +204,5 @@ impl ksni::Tray for GaGaTray {
 }
 
 pub fn tray_rgba() -> Vec<u8> {
-    let mut out = vec![0u8; 32 * 32 * 4];
-    for y in 0..32 {
-        for x in 0..32 {
-            let mut acc = [0u32; 4];
-            for dy in 0..8 {
-                for dx in 0..8 {
-                    let i = (((y * 8 + dy) * 256) + x * 8 + dx) * 4;
-                    let a = ICON[i + 3] as u32;
-                    for c in 0..3 {
-                        acc[c] += ICON[i + c] as u32 * a;
-                    }
-                    acc[3] += a;
-                }
-            }
-            let o = (y * 32 + x) * 4;
-            if acc[3] > 0 {
-                for c in 0..3 {
-                    out[o + c] = (acc[c] / acc[3]) as u8;
-                }
-            }
-            out[o + 3] = (acc[3] / 64) as u8;
-        }
-    }
-    out
+    include_bytes!(concat!(env!("OUT_DIR"), "/tray.rgba")).to_vec()
 }

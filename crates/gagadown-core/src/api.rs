@@ -217,12 +217,19 @@ async fn show(State(e): State<Engine>) -> StatusCode {
 }
 
 async fn tasks(State(e): State<Engine>) -> impl IntoResponse {
-    let v: Vec<_> = e
-        .views(0)
-        .into_iter()
-        .take(30)
-        .map(|t| {
-            json!({
+    // The extension only shows 30 rows. Avoid building histories, logs
+    // or doing filesystem metadata lookups for the rest of the list.
+    let tasks = e.inner.tasks.read().clone();
+    let mut active = 0;
+    let mut speed = 0.0;
+    let mut v = Vec::with_capacity(tasks.len().min(30));
+    for task in tasks {
+        let status = task.rec.lock().status;
+        active += usize::from(status == Status::Running);
+        if v.len() < 30 {
+            let t = crate::engine::view_of(&task, 0, false);
+            speed += t.speed;
+            v.push(json!({
                 "id": t.id.to_string(),
                 "filename": t.filename,
                 "size": t.size,
@@ -231,11 +238,12 @@ async fn tasks(State(e): State<Engine>) -> impl IntoResponse {
                 "status": format!("{:?}", t.status),
                 "connections": t.connections,
                 "error": t.error.map(|e| e.kind.label()),
-            })
-        })
-        .collect();
-    let active = e.views(0).iter().filter(|t| t.status == Status::Running).count();
-    Json(json!({ "tasks": v, "speed": e.total_speed(), "active": active }))
+            }));
+        } else if let Some(run) = task.run.lock().as_ref() {
+            speed += run.shared.speed();
+        }
+    }
+    Json(json!({ "tasks": v, "speed": speed, "active": active }))
 }
 
 pub fn router(engine: Engine) -> Router {

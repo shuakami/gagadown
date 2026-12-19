@@ -52,7 +52,9 @@ impl Table {
         let step = size / parts;
         let mut start = 0;
         for i in 0..parts {
-            let end = if i + 1 == parts { size } else { ((start + step) / ALIGN * ALIGN).max(start + 1).min(size) };
+            // Round cumulative boundaries, not each segment size. This keeps
+            // the last worker from inheriting every previous rounding error.
+            let end = if i + 1 == parts { size } else { ((i + 1) * step / ALIGN * ALIGN).max(start + 1).min(size) };
             segs.push(Seg::new(start, start, end));
             start = end;
         }
@@ -143,8 +145,8 @@ impl Table {
             .map(|(i, _)| i)?;
         let v = &mut self.segs[victim];
         let mut mid = v.pos + v.left() / 2;
-        let aligned = mid / ALIGN * ALIGN;
-        if aligned > v.pos + min_split / 2 {
+        let aligned = mid.saturating_add(ALIGN / 2) / ALIGN * ALIGN;
+        if aligned >= v.pos + min_split && aligned <= v.end - min_split {
             mid = aligned;
         }
         let end = v.end;

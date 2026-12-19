@@ -43,16 +43,16 @@ pub fn filename_from_disposition(v: &str) -> Option<String> {
     for part in v.split(';') {
         let part = part.trim();
         let Some((k, val)) = part.split_once('=') else { continue };
-        let k = k.trim().to_ascii_lowercase();
+        let k = k.trim();
         let val = val.trim().trim_matches('"');
-        if k == "filename*" {
+        if k.eq_ignore_ascii_case("filename*") {
             let enc = val.splitn(3, '\'').nth(2).unwrap_or(val);
             if let Ok(s) = percent_encoding::percent_decode_str(enc).decode_utf8() {
                 if !s.is_empty() {
                     return Some(s.into_owned());
                 }
             }
-        } else if k == "filename" && !val.is_empty() {
+        } else if k.eq_ignore_ascii_case("filename") && !val.is_empty() {
             let decoded = percent_encoding::percent_decode_str(val)
                 .decode_utf8()
                 .map(|s| s.into_owned())
@@ -112,12 +112,13 @@ pub async fn probe(client: &reqwest::Client, spec: &RequestSpec, url: &str, ua: 
         .headers(spec.header_map(ua))
         .header(reqwest::header::RANGE, "bytes=0-0")
         .timeout(timeout);
-    let resp = req.send().await?;
+    let mut resp = req.send().await?;
+    let body_len = resp.content_length();
     let status = resp.status().as_u16();
-    let headers = resp.headers().clone();
+    let headers = std::mem::take(resp.headers_mut());
     let final_url = resp.url().to_string();
     // Drain the 1-byte 206 body so hyper returns the warm TCP+TLS socket to the pool.
-    if status == 206 {
+    if status == 206 && body_len == Some(1) {
         let _ = resp.bytes().await;
     } else {
         drop(resp);

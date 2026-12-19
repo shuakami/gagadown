@@ -194,10 +194,12 @@ struct Ctx {
     sh: Arc<Shared>,
     file: Arc<File>,
     urls: Vec<String>,
+    headers: reqwest::header::HeaderMap,
     spec: crate::request::RequestSpec,
     ua: String,
     validator: Option<String>,
     min_split: u64,
+    latency_ms: u64,
     retries: u32,
     /// Largest byte range one request may ask for; the rest of the segment is re-requested.
     max_req: Option<u64>,
@@ -205,7 +207,7 @@ struct Ctx {
 
 impl Ctx {
     fn headers(&self) -> reqwest::header::HeaderMap {
-        self.spec.header_map(&self.ua)
+        self.headers.clone()
     }
 
     fn log(&self, s: impl Into<String>) {
@@ -216,7 +218,15 @@ impl Ctx {
         // Endgame: as the tail shrinks, allow finer splits so no connection idles.
         let left = self.sh.table.lock().as_ref().map(|t| t.left_total()).unwrap_or(0);
         let target = self.sh.target.load(Ordering::Relaxed).max(1) as u64;
-        (left / (target * 4)).clamp(64 * 1024, self.min_split)
+        let base = (left / (target * 4)).clamp(64 * 1024, self.min_split);
+        if self.latency_ms >= 500 {
+            return base;
+        }
+        // Avoid handing a fast worker's last bytes to a connection that will
+        // still be waiting for its headers when the original would finish.
+        let per_stream = self.sh.speed() / self.sh.active.load(Ordering::Relaxed).max(1) as f64;
+        let flight = per_stream * self.latency_ms.min(1000) as f64 / 1000.0;
+        base.max((flight as u64).min(2 << 20))
     }
 }
 
@@ -374,10 +384,12 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
             }
             u
         },
+        headers: spec.header_map(&ua),
         spec,
         ua,
         validator,
         min_split: settings.min_split_size,
+        latency_ms: info.latency_ms,
         retries: settings.segment_retries,
         // Baidu PCS answers 403 (31326) to ranges above ~8 MB for non-member clients.
         max_req: [info.final_url.as_str(), rec.spec.url.as_str()]
@@ -398,16 +410,21 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
         if is_baidu_pcs_host(&host) {
             cap = cap.min(8);
         }
-        // Open as many connections as the file can use right away; slow start takes it from there.
-        let by_size = ((size / (512 * 1024)) as usize).max(1);
-        let fresh_start = by_size.min(settings.initial_connections.max(1));
-        let start = if learned.best_conns > 0 { learned.best_conns.max(fresh_start.min(settings.initial_connections)) } else { fresh_start }.min(cap);
+        // Use smaller first ranges on short, low-latency transfers. Cap the
+        // fan-out for small files and keep configured and learned ceilings.
+        let unit = if info.latency_ms < 80 && size <= 4 << 20 {
+            (settings.min_split_size / 2).max(128 << 10)
+        } else {
+            settings.min_split_size.max(512 << 10)
+        };
+        let by_size = ((size / unit) as usize).max(1);
+        let start = learned.best_conns.max(settings.initial_connections).min(cap).min(by_size);
         sh.target.store(start.max(1), Ordering::Relaxed);
         sh.single.store(false, Ordering::Relaxed);
         {
             let t = match &remaining {
                 Some(rem) => Table::from_remaining(size, rem),
-                None => Table::fresh(size, start, settings.min_split_size),
+                None => Table::fresh(size, start, settings.min_split_size.min(unit)),
             };
             *sh.table.lock() = Some(t);
         }
@@ -545,19 +562,26 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
     let mut workers = tokio::task::JoinSet::new();
     let mut next_wid: u32 = 0;
     let mut ctl = Controller { cap, slow_start: true, last: 0.0, best: 0.0, best_target: sh.target.load(Ordering::Relaxed), probing: None, windows: 0, throttles_seen: 0 };
-    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    // Sample several round trips before scaling up on higher latency links.
+    let ramp = Duration::from_millis(ctx.latency_ms.saturating_mul(2).clamp(40, 1000));
+    let mut tick = tokio::time::interval(ramp.min(Duration::from_millis(50)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_fast = Instant::now();
     let mut last_fast_rx = sh.received.load(Ordering::Relaxed);
     let mut last_sample = Instant::now();
     let mut last_received = sh.received.load(Ordering::Relaxed);
-    let mut window_bytes = 0u64;
+    let mut window_rx = last_received;
     let mut window_start = Instant::now();
     let mut stalled_since: Option<Instant> = None;
     let mut ewma = 0.0f64;
 
     loop {
         // Spawn up to target.
-        let min = ctx.eff_min_split();
+        let min = if sh.active.load(Ordering::Relaxed) < sh.target.load(Ordering::Relaxed) {
+            ctx.eff_min_split()
+        } else {
+            ctx.min_split
+        };
         loop {
             let active = sh.active.load(Ordering::Relaxed);
             if sh.cancel.is_cancelled() || active >= sh.target.load(Ordering::Relaxed) {
@@ -600,8 +624,8 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
             }
         }
 
-        // 250 ms fast speed update so UI shows live speed immediately on startup.
-        if last_fast.elapsed() >= Duration::from_millis(250) {
+        // Publish the first nonzero sample early; smooth subsequent updates.
+        if last_fast.elapsed() >= Duration::from_millis(if ewma == 0.0 { 50 } else { 250 }) {
             let fdt = last_fast.elapsed().as_secs_f64();
             last_fast = Instant::now();
             let rx = sh.received.load(Ordering::Relaxed);
@@ -618,7 +642,6 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
             let rx = sh.received.load(Ordering::Relaxed);
             let inst = (rx - last_received) as f64 / dt;
             last_received = rx;
-            window_bytes += (inst * dt) as u64;
             {
                 let mut h = sh.history.lock();
                 if h.len() >= 120 {
@@ -640,15 +663,17 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
             }
         }
 
-        // 1 s control window during slow start for faster ramp-up, 2 s in steady state.
-        let window = if ctl.slow_start { Duration::from_secs(1) } else { Duration::from_secs(2) };
-        if window_start.elapsed() >= window {
-            let speed = window_bytes as f64 / window_start.elapsed().as_secs_f64();
-            window_bytes = 0;
+        // Read byte counters independently of the one-second chart samples.
+        let window = if ctl.slow_start { ramp } else { Duration::from_secs(2) };
+        let throttles = sh.throttles.load(Ordering::Relaxed);
+        let limited = ctx.inner.limiter.rate() != 0;
+        if window_start.elapsed() + Duration::from_millis(2) >= window || throttles > ctl.throttles_seen {
+            let rx = sh.received.load(Ordering::Relaxed);
+            let speed = rx.saturating_sub(window_rx) as f64 / window_start.elapsed().as_secs_f64().max(0.001);
+            window_rx = rx;
             window_start = Instant::now();
             let saturated = sh.active.load(Ordering::Relaxed) >= sh.target.load(Ordering::Relaxed);
-            let throttles = sh.throttles.load(Ordering::Relaxed);
-            if saturated || throttles > ctl.throttles_seen {
+            if (saturated && !limited && speed > 0.0) || throttles > ctl.throttles_seen {
                 let n = ctl.step(&sh, speed, throttles);
                 sh.target.store(n.max(1), Ordering::Relaxed);
             }
@@ -723,7 +748,7 @@ async fn failover(ctx: &Ctx) {
 async fn worker(ctx: Arc<Ctx>, wid: u32) -> bool {
     let sh = &ctx.sh;
     let mut attempt = 0u32;
-    let mut buf = Vec::with_capacity(FLUSH_AT + 256 * 1024);
+    let mut buf = Vec::new();
     loop {
         if sh.cancel.is_cancelled() {
             return false;
@@ -888,11 +913,12 @@ async fn segment(ctx: &Ctx, idx: usize, wid: u32, buf: &mut Vec<u8>) -> DlResult
     let mut stream = resp.bytes_stream();
     let mut off = start;
     let mut idle = Duration::ZERO;
-    let mut spare = Vec::with_capacity(FLUSH_AT + 256 * 1024);
+    let mut spare = Vec::new();
     let mut pending: Option<tokio::task::JoinHandle<DlResult<(Vec<u8>, u64)>>> = None;
     let sleep = tokio::time::sleep(Duration::from_secs(1));
     tokio::pin!(sleep);
     buf.clear();
+    buf.reserve((req_end - start).min((FLUSH_AT + 256 * 1024) as u64) as usize);
     loop {
         sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
         let chunk = tokio::select! {
@@ -942,6 +968,7 @@ async fn segment(ctx: &Ctx, idx: usize, wid: u32, buf: &mut Vec<u8>) -> DlResult
         }
         if buf.len() >= FLUSH_AT {
             flush_bg(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
+            buf.reserve(req_end.saturating_sub(off).min((FLUSH_AT + 256 * 1024) as u64) as usize);
         }
     }
 }
@@ -1011,7 +1038,7 @@ async fn single_stream(ctx: Arc<Ctx>, size: Option<u64>) -> DlResult<u64> {
                 t.claim(0, u64::MAX / 4);
             }
             let mut stream = resp.bytes_stream();
-            let mut buf = Vec::with_capacity(FLUSH_AT + 256 * 1024);
+            let mut buf = Vec::with_capacity(size.unwrap_or(u64::MAX).min((FLUSH_AT + 256 * 1024) as u64) as usize);
             let end = loop {
                 let next = tokio::select! {
                     n = tokio::time::timeout(CHUNK_TIMEOUT, stream.next()) => n,

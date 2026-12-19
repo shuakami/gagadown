@@ -158,7 +158,7 @@ pub async fn apply(state: &State, engine: &Engine, tag: String, url: String) {
         }
     };
     let path = loop {
-        let view = engine.views(0).into_iter().find(|v| v.id == id);
+        let view = engine.view(id, 0);
         match view {
             // 任务被用户从列表里删了。
             None => {

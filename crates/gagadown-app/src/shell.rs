@@ -15,21 +15,21 @@ impl Desktop {
     fn dispatch_shell(&self, path: &Path, action: fn(&Path) -> io::Result<()>) {
         let target = path.to_owned();
         let tx = self.tx.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("gagadown-shell".into())
-            .spawn(move || {
-                if let Err(error) = action(&target) {
-                    let _ = tx.try_send(Signal::OpenFailed(error));
-                }
-            })
-        {
-            let _ = self.tx.try_send(Signal::OpenFailed(error));
-        }
+        self.rt.spawn_blocking(move || {
+            if let Err(error) = action(&target) {
+                let _ = tx.try_send(Signal::OpenFailed(error));
+            }
+        });
     }
 }
 
 #[cfg(windows)]
 fn open(path: &Path) -> io::Result<()> {
+    shell_action(path, false)
+}
+
+#[cfg(windows)]
+fn shell_action(path: &Path, select: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::{
         System::Com::{
@@ -42,7 +42,7 @@ fn open(path: &Path) -> io::Result<()> {
     };
 
     let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // The dedicated STA has no message loop. Wait for the shell to dispatch
+    // The blocking worker has no message loop. Wait for the shell to dispatch
     // the request before tearing down COM, not for the player to exit.
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -60,6 +60,19 @@ fn open(path: &Path) -> io::Result<()> {
         );
         if hr < 0 {
             return Err(io::Error::other(format!("COM: {hr:#x}")));
+        }
+        if select {
+            use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+            let item = ILCreateFromPathW(file.as_ptr());
+            if !item.is_null() {
+                // With zero children the Shell selects the absolute item in its parent.
+                let result = SHOpenFolderAndSelectItems(item, 0, std::ptr::null(), 0);
+                ILFree(item);
+                CoUninitialize();
+                return if result >= 0 { Ok(()) } else { Err(io::Error::other(format!("Shell: {result:#x}"))) };
+            }
+            CoUninitialize();
+            return Err(io::Error::from(io::ErrorKind::NotFound));
         }
         let result = if ShellExecuteExW(&mut info) == 0 {
             Err(io::Error::last_os_error())
@@ -84,6 +97,9 @@ fn reveal(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        if shell_action(path, true).is_ok() {
+            return Ok(());
+        }
         if path.exists() {
             std::process::Command::new("explorer.exe")
                 .raw_arg(format!("/select,\"{}\"", path.display()))
