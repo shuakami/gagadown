@@ -117,9 +117,11 @@ pub async fn probe(client: &reqwest::Client, spec: &RequestSpec, url: &str, ua: 
     let status = resp.status().as_u16();
     let headers = std::mem::take(resp.headers_mut());
     let final_url = resp.url().to_string();
-    // Drain the 1-byte 206 body so hyper returns the warm TCP+TLS socket to the pool.
+    // A one-byte body normally arrives with the headers. Give hyper a
+    // short opportunity to pool the connection, but never spend the full
+    // request deadline waiting for an optional byte on a stalled socket.
     if status == 206 && body_len == Some(1) {
-        let _ = resp.bytes().await;
+        let _ = tokio::time::timeout(Duration::from_millis(80), resp.bytes()).await;
     } else {
         drop(resp);
     }

@@ -37,11 +37,25 @@ pub struct TaskEntry {
     pub rec: Mutex<TaskRecord>,
     pub run: Mutex<Option<RunHandle>>,
     operation: tokio::sync::Mutex<()>,
+    completed_view: Mutex<Option<Arc<TaskView>>>,
 }
 
 impl TaskEntry {
+    fn new(rec: TaskRecord) -> Arc<Self> {
+        Arc::new(Self {
+            rec: Mutex::new(rec),
+            run: Mutex::new(None),
+            operation: tokio::sync::Mutex::new(()),
+            completed_view: Mutex::new(None),
+        })
+    }
+
     pub fn with<R>(&self, f: impl FnOnce(&mut TaskRecord) -> R) -> R {
-        f(&mut self.rec.lock())
+        let mut record = self.rec.lock();
+        if record.status == Status::Completed {
+            self.completed_view.lock().take();
+        }
+        f(&mut record)
     }
 
     pub fn snapshot_record(&self) -> TaskRecord {
@@ -50,6 +64,9 @@ impl TaskEntry {
 
     pub fn log(&self, s: impl Into<String>) {
         let mut r = self.rec.lock();
+        if r.status == Status::Completed {
+            self.completed_view.lock().take();
+        }
         r.log.push(LogLine { at: now_secs(), text: s.into() });
         if r.log.len() > 60 {
             let n = r.log.len() - 60;
@@ -135,6 +152,12 @@ pub struct Inner {
     pub conn_budget: Arc<Semaphore>,
     budget_size: Mutex<usize>,
     dirty: AtomicBool,
+    save_lock: Mutex<()>,
+    schedule_lock: Mutex<()>,
+    pub(crate) path_lock: Mutex<()>,
+    // A checkpoint during a slow Shell operation must still contain the
+    // affected records until the result of the operation is known.
+    removing: Mutex<HashMap<Uuid, Arc<TaskEntry>>>,
     slot_available: tokio::sync::Notify,
     shutting_down: AtomicBool,
     pub notices: Mutex<VecDeque<Notice>>,
@@ -147,6 +170,16 @@ pub struct Inner {
 }
 
 impl Inner {
+    pub(crate) fn path_taken(&self, except: Uuid, path: &Path) -> bool {
+        let matches = |t: &Arc<TaskEntry>| {
+            let r = t.rec.lock();
+            r.id != except && r.path.as_deref() == Some(path)
+        };
+        self.tasks.read().iter().any(matches)
+            || self.removing.lock().values().any(matches)
+            || self.deleted.lock().iter().any(|d| d.rec.status != Status::Completed && d.rec.path.as_deref() == Some(path))
+    }
+
     pub fn taken_paths(&self, except: Uuid) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = self
             .tasks
@@ -157,6 +190,7 @@ impl Inner {
                 if r.id == except { None } else { r.path.clone() }
             })
             .collect();
+        v.extend(self.removing.lock().values().filter_map(|t| t.rec.lock().path.clone()));
         v.extend(self.deleted.lock().iter().filter(|d| d.rec.status != Status::Completed).filter_map(|d| d.rec.path.clone()));
         v
     }
@@ -303,7 +337,7 @@ impl Engine {
                 if r.status == Status::Running {
                     r.status = Status::Queued;
                 }
-                Arc::new(TaskEntry { rec: Mutex::new(r), run: Mutex::new(None), operation: tokio::sync::Mutex::new(()) })
+                TaskEntry::new(r)
             })
             .collect();
         download::set_cache_dir(settings.cache_dir.clone());
@@ -322,6 +356,10 @@ impl Engine {
             deleted: Mutex::new(state.deleted),
             routes,
             dirty: AtomicBool::new(false),
+            save_lock: Mutex::new(()),
+            schedule_lock: Mutex::new(()),
+            path_lock: Mutex::new(()),
+            removing: Default::default(),
             slot_available: tokio::sync::Notify::new(),
             shutting_down: AtomicBool::new(false),
             notices: Mutex::new(VecDeque::new()),
@@ -446,6 +484,9 @@ impl Engine {
         self.inner.rt.spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(400));
             let mut n: u64 = 0;
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut maintenance: Option<tokio::task::JoinHandle<()>> = None;
+            let mut checkpoint: Option<tokio::task::JoinHandle<()>> = None;
             loop {
                 tokio::select! {
                     _ = eng.inner.slot_available.notified() => {
@@ -459,26 +500,42 @@ impl Engine {
                 }
                 n += 1;
                 eng.schedule();
-                if n % 5 == 0 {
+                if n % 5 == 0 && checkpoint.as_ref().is_none_or(|j| j.is_finished()) {
                     let running = eng.inner.tasks.read().iter().any(|t| t.run.lock().is_some());
-                    if running || eng.inner.dirty.swap(false, Ordering::Relaxed) {
-                        let _ = eng.save();
+                    if eng.inner.dirty.swap(false, Ordering::Relaxed) || running {
+                        let writer = eng.clone();
+                        checkpoint = Some(tokio::task::spawn_blocking(move || {
+                            if let Err(error) = writer.save() {
+                                writer.inner.dirty.store(true, Ordering::Relaxed);
+                                tracing::warn!("checkpoint failed: {error}");
+                            }
+                        }));
                     }
                 }
-                if n % 150 == 1 {
-                    eng.housekeeping();
+                // Defer the first directory walk until after the startup burst.
+                if n % 150 == 15 && maintenance.as_ref().is_none_or(|j| j.is_finished()) {
+                    let worker = eng.clone();
+                    maintenance = Some(tokio::task::spawn_blocking(move || worker.housekeeping()));
                 }
             }
         });
     }
 
     fn schedule(&self) {
+        // A simultaneous add, resume or task completion cannot reserve
+        // the same free slots twice.
+        let _scheduling = self.inner.schedule_lock.lock();
         if self.inner.shutting_down.load(Ordering::Acquire) { return; }
         let max = self.inner.settings.read().max_concurrent_tasks;
         let now = now_secs();
-        let tasks = self.inner.tasks.read().clone();
-        let mut running = tasks.iter().filter(|t| t.run.lock().is_some()).count();
-        for t in &tasks {
+        let tasks = self.inner.tasks.read();
+        let mut running = 0;
+        let mut queued = Vec::new();
+        for t in tasks.iter() {
+            if t.run.lock().is_some() {
+                running += 1;
+                continue;
+            }
             let mut r = t.rec.lock();
             if r.status == Status::Failed {
                 if let Some(at) = r.next_retry_at {
@@ -491,16 +548,12 @@ impl Engine {
                     }
                 }
             }
+            if r.status == Status::Queued && queued.len() < max {
+                queued.push(t.clone());
+            }
         }
-        for t in &tasks {
-            if running >= max {
-                break;
-            }
-            let queued = t.rec.lock().status == Status::Queued && t.run.lock().is_none();
-            if queued {
-                self.start(t.clone());
-                running += 1;
-            }
+        for t in queued.into_iter().take(max.saturating_sub(running)) {
+            self.start(t);
         }
     }
 
@@ -534,12 +587,19 @@ impl Engine {
     }
 
     pub fn save(&self) -> DlResult<()> {
+        // Snapshot and rename as a unit. Concurrent removals and checkpoints
+        // must never race over the same temporary file or publish stale data.
+        let _save = self.inner.save_lock.lock();
         let updates = self.data_dir().join("updates");
-        let tasks: Vec<TaskRecord> = self.inner.tasks.read().iter()
+        let live = self.inner.tasks.read();
+        let pending = self.inner.removing.lock();
+        let tasks: Vec<TaskRecord> = live.iter().chain(pending.values())
             .map(|t| t.persistable())
             .filter(|r| !is_installer(&r.source, &r.dir, &updates))
             .collect();
         let deleted = self.inner.deleted.lock().clone();
+        drop(pending);
+        drop(live);
         let st = State { tasks, deleted };
         let plain = serde_json::to_vec(&st).map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))?;
         let data = self.inner.state_cipher.encrypt(&plain)
@@ -566,7 +626,7 @@ impl Engine {
             self.purge_deleted(Some(id));
         }
         if s.orphan_auto_clean_days > 0 {
-            let rep = self.cache_report();
+            let rep = self.scan_cache(false);
             for it in rep.items.iter().filter(|i| i.kind == CacheKind::Orphan) {
                 if now.saturating_sub(it.modified) > s.orphan_auto_clean_days * 86400 {
                     let _ = std::fs::remove_file(&it.path);
@@ -600,18 +660,18 @@ impl Engine {
         let size = probe.and_then(|p| p.size).or(req.size_hint);
         let spec = RequestSpec {
             url: url.clone(),
-            mirrors: req.mirrors.clone(),
-            headers: req.headers.clone(),
-            cookies: req.cookies.clone(),
-            referrer: req.referrer.clone(),
-            user_agent: req.user_agent.clone(),
+            mirrors: req.mirrors,
+            headers: req.headers,
+            cookies: req.cookies,
+            referrer: req.referrer,
+            user_agent: req.user_agent,
         };
 
-        let tasks = self.inner.tasks.read().clone();
+        let tasks = self.inner.tasks.read();
         let updates = self.data_dir().join("updates");
         let installer = req.source.as_deref() == Some("updater")
             && req.dir.as_deref() == Some(updates.as_path());
-        for t in &tasks {
+        for t in tasks.iter() {
             let mut r = t.rec.lock();
             if installer != is_installer(&r.source, &r.dir, &updates) {
                 continue;
@@ -622,11 +682,15 @@ impl Engine {
                     r.status = Status::Queued;
                     r.error = None;
                 }
+                if r.status == Status::Queued {
+                    self.inner.dirty.store(true, Ordering::Relaxed);
+                    self.inner.slot_available.notify_one();
+                }
                 return Ok(AddOutcome { id: r.id, existed: true, refreshed: false, filename: r.filename.clone() });
             }
         }
         if req.allow_refresh && !installer && !filename.is_empty() {
-            for t in &tasks {
+            for t in tasks.iter() {
                 let mut r = t.rec.lock();
                 if is_installer(&r.source, &r.dir, &updates) {
                     continue;
@@ -643,16 +707,17 @@ impl Engine {
                     r.auto_retries = 0;
                     r.log.push(LogLine { at: now_secs(), text: tr("已从浏览器续上新链接").into() });
                     self.inner.dirty.store(true, Ordering::Relaxed);
+                    self.inner.slot_available.notify_one();
                     return Ok(AddOutcome { id: r.id, existed: true, refreshed: true, filename: r.filename.clone() });
                 }
             }
         }
 
-        let settings = self.settings();
+        drop(tasks);
         let rec = TaskRecord {
             id: Uuid::new_v4(),
             spec,
-            dir: req.dir.clone().unwrap_or(settings.download_dir.clone()),
+            dir: req.dir.unwrap_or_else(|| self.inner.settings.read().download_dir.clone()),
             filename: filename.clone(),
             path: None,
             size,
@@ -669,15 +734,15 @@ impl Engine {
             downloaded: 0,
             created_at: now_secs(),
             finished_at: None,
-            sha256: req.sha256.clone(),
+            sha256: req.sha256,
             route: probe.map(|p| p.route.clone()),
             route_latency_ms: probe.map(|p| p.latency_ms),
             elapsed_secs: 0.0,
-            source: req.source.clone().unwrap_or_else(|| "manual".into()),
+            source: req.source.unwrap_or_else(|| "manual".into()),
             log: Vec::new(),
         };
         let id = rec.id;
-        let entry = Arc::new(TaskEntry { rec: Mutex::new(rec), run: Mutex::new(None), operation: tokio::sync::Mutex::new(()) });
+        let entry = TaskEntry::new(rec);
         // Size alone is an estimate until the real probe; the run overwrites it.
         entry.with(|r| r.size = None);
         self.inner.tasks.write().insert(0, entry);
@@ -686,48 +751,65 @@ impl Engine {
         Ok(AddOutcome { id, existed: false, refreshed: false, filename })
     }
 
-    pub fn pause(&self, id: Uuid) {
-        let Some(t) = self.inner.find(id) else { return };
+    fn pause_entry(t: &TaskEntry) {
         if let Some(sh) = t.shared() {
             sh.stop.store(StopReason::Pause as u8, Ordering::Relaxed);
             sh.cancel.cancel();
         }
-        t.with(|r| {
-            if matches!(r.status, Status::Queued | Status::Running | Status::Failed) {
-                r.status = Status::Paused;
-                r.next_retry_at = None;
-            }
-        });
-        self.inner.dirty.store(true, Ordering::Relaxed);
+        let mut r = t.rec.lock();
+        if matches!(r.status, Status::Queued | Status::Running | Status::Failed) {
+            r.status = Status::Paused;
+            r.next_retry_at = None;
+        }
+    }
+
+    pub fn pause(&self, id: Uuid) {
+        if let Some(t) = self.inner.find(id) {
+            Self::pause_entry(&t);
+            self.inner.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn queue_entry(t: &TaskEntry, failed_only: bool) -> bool {
+        let Ok(_operation) = t.operation.try_lock() else { return false };
+        let mut r = t.rec.lock();
+        if r.status != Status::Failed && (failed_only || r.status != Status::Paused) {
+            return false;
+        }
+        r.status = Status::Queued;
+        r.error = None;
+        r.next_retry_at = None;
+        r.auto_retries = 0;
+        true
     }
 
     pub fn resume(&self, id: Uuid) {
-        let Some(t) = self.inner.find(id) else { return };
-        let Ok(operation) = t.operation.try_lock() else { return };
-        t.with(|r| {
-            if matches!(r.status, Status::Paused | Status::Failed) {
-                r.status = Status::Queued;
-                r.error = None;
-                r.next_retry_at = None;
-                r.auto_retries = 0;
-            }
-        });
-        drop(operation);
-        self.schedule();
+        if let Some(t) = self.inner.find(id) {
+            Self::queue_entry(&t, false);
+            self.schedule();
+        }
     }
 
     pub fn pause_all(&self) {
-        let ids: Vec<Uuid> = self.inner.tasks.read().iter().map(|t| t.rec.lock().id).collect();
-        for id in ids {
-            self.pause(id);
+        for t in self.inner.tasks.read().iter() {
+            Self::pause_entry(t);
+        }
+        self.inner.dirty.store(true, Ordering::Relaxed);
+    }
+
+    fn queue_all(&self, failed_only: bool) {
+        let mut changed = false;
+        for t in self.inner.tasks.read().iter() {
+            changed |= Self::queue_entry(t, failed_only);
+        }
+        if changed {
+            self.inner.dirty.store(true, Ordering::Relaxed);
+            self.schedule();
         }
     }
 
     pub fn resume_all(&self) {
-        let ids: Vec<Uuid> = self.inner.tasks.read().iter().map(|t| t.rec.lock().id).collect();
-        for id in ids {
-            self.resume(id);
-        }
+        self.queue_all(false);
     }
 
     /// Restart from zero, discarding partial data.
@@ -737,12 +819,13 @@ impl Engine {
         if !self.stop_and_wait(&t, StopReason::Pause).await {
             return;
         }
+        let path = t.rec.lock().path.clone();
+        if let Some(path) = path {
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(part_path(&path))).await;
+        }
         t.with(|r| {
-            if let Some(p) = &r.path {
-                let _ = std::fs::remove_file(part_path(p));
-                if r.status == Status::Completed {
-                    r.path = None;
-                }
+            if r.status == Status::Completed {
+                r.path = None;
             }
             r.remaining = None;
             r.downloaded = 0;
@@ -751,6 +834,7 @@ impl Engine {
             r.finished_at = None;
             r.elapsed_secs = 0.0;
         });
+        drop(_operation);
         self.schedule();
     }
 
@@ -784,38 +868,92 @@ impl Engine {
     }
 
     pub async fn remove(&self, id: Uuid, mode: RemoveMode) {
-        // Detach first so the UI and the scheduler stop seeing the task right away;
-        // stopping the run and unlinking files continue in the background.
-        let (t, slot) = {
+        self.remove_many(&[id], mode).await;
+    }
+
+    pub async fn remove_many(&self, ids: &[Uuid], mode: RemoveMode) {
+        let requested: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let mut detached = Vec::new();
+        {
             let mut tasks = self.inner.tasks.write();
-            let Some(i) = tasks.iter().position(|t| t.rec.lock().id == id) else { return };
-            (tasks.remove(i), i)
-        };
-        self.inner.dirty.store(true, Ordering::Relaxed);
+            let mut pending = self.inner.removing.lock();
+            let mut slot = 0;
+            tasks.retain(|t| {
+                let id = t.rec.lock().id;
+                let take = requested.contains(&id);
+                if take {
+                    pending.insert(id, t.clone());
+                    detached.push((t.clone(), slot));
+                }
+                slot += 1;
+                !take
+            });
+        }
+        if detached.is_empty() {
+            return;
+        }
+        // Stop all selected transfers promptly even when one writer is slow.
+        for (t, _) in &detached {
+            if let Some(sh) = t.shared() {
+                sh.stop.store(StopReason::Remove as u8, Ordering::Relaxed);
+                sh.cancel.cancel();
+            }
+        }
+        let mut removed = Vec::new();
+        let mut finished = Vec::new();
+        for (t, slot) in detached {
+            let id = t.rec.lock().id;
+            if let Ok(record) = self.remove_detached(t, slot, mode).await {
+                finished.push(id);
+                removed.extend(record);
+            }
+        }
+        {
+            let mut pending = self.inner.removing.lock();
+            for id in &finished {
+                pending.remove(id);
+            }
+            if !removed.is_empty() {
+                self.inner.deleted.lock().splice(..0, removed);
+            }
+        }
+        let writer = self.clone();
+        let saved = tokio::task::spawn_blocking(move || writer.save()).await;
+        if !matches!(saved, Ok(Ok(()))) {
+            self.inner.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    async fn remove_detached(&self, t: Arc<TaskEntry>, slot: usize, mode: RemoveMode) -> Result<Option<DeletedRecord>, ()> {
         let reattach = |why: String| {
             t.log(trf("删除失败，已恢复任务以便重试: {0}", &[&why]));
             self.inner.notify(trf("删除失败: {0}", &[&why]));
             let mut tasks = self.inner.tasks.write();
+            self.inner.removing.lock().remove(&t.rec.lock().id);
             let i = slot.min(tasks.len());
             tasks.insert(i, t.clone());
             drop(tasks);
             self.inner.dirty.store(true, Ordering::Relaxed);
-            let _ = self.save();
         };
         let _operation = t.operation.lock().await;
         if !self.stop_and_wait(&t, StopReason::Remove).await {
             reattach(tr("任务仍在运行").into());
-            return;
+            return Err(());
         }
         let rec = t.persistable();
-        let cleanup = (|| -> Result<(), String> {
-            if let Some(p) = &rec.path {
+        if mode == RemoveMode::KeepFiles {
+            return Ok(Some(DeletedRecord { rec, deleted_at: now_secs(), mode }));
+        }
+        let path = rec.path.clone();
+        let complete = rec.status == Status::Completed;
+        let cleanup = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if let Some(p) = &path {
                 match mode {
                     RemoveMode::KeepFiles => {}
                     RemoveMode::TrashFiles => {
                         // Incomplete downloads have only a partial file. Do not
                         // leave it behind until the user deletes the record again.
-                        let path = if rec.status == Status::Completed { p.clone() } else { part_path(p) };
+                        let path = if complete { p.clone() } else { part_path(p) };
                         if path.try_exists().map_err(|e| e.to_string())? {
                             trash::delete(&path).map_err(|e| e.to_string())?;
                         }
@@ -832,16 +970,12 @@ impl Engine {
                 }
             }
             Ok(())
-        })();
+        }).await.unwrap_or_else(|e| Err(e.to_string()));
         if let Err(e) = cleanup {
             reattach(e);
-            return;
+            return Err(());
         }
-        if mode != RemoveMode::DeleteFiles {
-            self.inner.deleted.lock().insert(0, DeletedRecord { rec, deleted_at: now_secs(), mode });
-        }
-        self.inner.dirty.store(true, Ordering::Relaxed);
-        let _ = self.save();
+        Ok((mode != RemoveMode::DeleteFiles).then(|| DeletedRecord { rec, deleted_at: now_secs(), mode }))
     }
 
     pub fn restore(&self, id: Uuid) -> bool {
@@ -870,7 +1004,7 @@ impl Engine {
             rec.status = Status::Paused;
         }
         rec.log.push(LogLine { at: now_secs(), text: tr("已从最近删除恢复").into() });
-        self.inner.tasks.write().insert(0, Arc::new(TaskEntry { rec: Mutex::new(rec), run: Mutex::new(None), operation: tokio::sync::Mutex::new(()) }));
+        self.inner.tasks.write().insert(0, TaskEntry::new(rec));
         self.inner.dirty.store(true, Ordering::Relaxed);
         true
     }
@@ -878,8 +1012,8 @@ impl Engine {
     /// Empty the recently-deleted list; `mode` decides what happens to files still on disk.
     pub fn clear_deleted(&self, mode: RemoveMode) {
         if mode != RemoveMode::KeepFiles {
-            let files: Vec<PathBuf> = self.inner.deleted.lock().iter().filter_map(|d| d.rec.path.clone()).filter(|p| p.is_file()).collect();
-            for p in files {
+            let files: Vec<PathBuf> = self.inner.deleted.lock().iter().filter_map(|d| d.rec.path.clone()).collect();
+            for p in files.into_iter().filter(|p| p.is_file()) {
                 if self.inner.tasks.read().iter().any(|t| t.rec.lock().path.as_ref() == Some(&p)) {
                     continue;
                 }
@@ -929,10 +1063,7 @@ impl Engine {
     }
 
     pub fn retry_failed(&self) {
-        let ids: Vec<Uuid> = self.inner.tasks.read().iter().filter(|t| t.rec.lock().status == Status::Failed).map(|t| t.rec.lock().id).collect();
-        for id in ids {
-            self.resume(id);
-        }
+        self.queue_all(true);
     }
 
     pub async fn shutdown(&self) {
@@ -974,16 +1105,41 @@ impl Engine {
         tasks.iter().map(|t| view_of(t, seg_detail, false)).collect()
     }
 
+    /// Reuse immutable history across progress frames. The file check runs
+    /// separately so an unavailable drive never blocks this snapshot.
+    pub fn desktop_views(&self, seg_detail: usize, missing: &HashMap<Uuid, PathBuf>) -> Vec<Arc<TaskView>> {
+        let tasks = self.inner.tasks.read().clone();
+        tasks.iter().map(|t| {
+            let r = t.rec.lock();
+            if r.status != Status::Completed {
+                drop(r);
+                return Arc::new(view_of(t, seg_detail, false));
+            }
+            let mut cache = t.completed_view.lock();
+            let v = cache.get_or_insert_with(|| Arc::new(record_view(&r, 0)));
+            let gone = r.path.as_ref().is_none_or(|p| missing.get(&r.id) == Some(p));
+            if gone != v.file_missing {
+                Arc::make_mut(v).file_missing = gone;
+            }
+            v.clone()
+        }).collect()
+    }
+
     pub fn deleted(&self) -> Vec<DeletedRecord> {
         self.inner.deleted.lock().clone()
     }
 
     pub fn cache_report(&self) -> CacheReport {
+        self.scan_cache(true)
+    }
+
+    fn scan_cache(&self, check_missing: bool) -> CacheReport {
         let settings = self.settings();
         let mut rep = CacheReport::default();
         let mut active: HashMap<PathBuf, Uuid> = HashMap::new();
         let mut dirs: Vec<PathBuf> = vec![settings.download_dir.clone()];
         dirs.extend(settings.cache_dir.clone());
+        let mut completed = Vec::new();
         for t in self.inner.tasks.read().iter() {
             let r = t.rec.lock();
             if !dirs.contains(&r.dir) {
@@ -991,12 +1147,19 @@ impl Engine {
             }
             if let Some(p) = &r.path {
                 if r.status == Status::Completed {
-                    if !p.exists() {
-                        rep.missing_files += 1;
-                    }
+                    if check_missing { completed.push(p.clone()); }
                 } else {
                     active.insert(part_path(p), r.id);
                 }
+            }
+        }
+        // Filesystem probes can block on offline drives. Keep them outside
+        // both the task list lock and each task record lock.
+        rep.missing_files = completed.iter().filter(|p| !p.exists()).count();
+        for t in self.inner.removing.lock().values() {
+            let r = t.rec.lock();
+            if let Some(p) = &r.path {
+                active.insert(part_path(p), r.id);
             }
         }
         let mut deleted: HashMap<PathBuf, Uuid> = HashMap::new();
@@ -1059,17 +1222,29 @@ impl Engine {
 
     /// Remove completed tasks whose file has been moved or deleted outside the app.
     pub fn prune_missing(&self) -> usize {
-        let mut n = 0;
-        self.inner.tasks.write().retain(|t| {
-            let r = t.rec.lock();
-            let gone = r.status == Status::Completed && r.path.as_ref().map(|p| !p.exists()).unwrap_or(true);
-            if gone {
-                n += 1;
+        let mut missing = HashMap::new();
+        let tasks = self.inner.tasks.read().clone();
+        for t in tasks {
+            let (id, path) = {
+                let r = t.rec.lock();
+                if r.status != Status::Completed { continue; }
+                (r.id, r.path.clone())
+            };
+            if path.as_ref().is_none_or(|p| matches!(p.try_exists(), Ok(false))) {
+                missing.insert(id, path);
             }
-            !gone
+        }
+        if missing.is_empty() {
+            return 0;
+        }
+        let mut tasks = self.inner.tasks.write();
+        let before = tasks.len();
+        tasks.retain(|t| {
+            let r = t.rec.lock();
+            r.status != Status::Completed || missing.get(&r.id) != Some(&r.path)
         });
         self.inner.dirty.store(true, Ordering::Relaxed);
-        n
+        before - tasks.len()
     }
 
     pub fn clear_completed(&self) {
@@ -1093,9 +1268,7 @@ fn allocated_bytes(m: &std::fs::Metadata) -> u64 {
     m.len()
 }
 
-pub(crate) fn view_of(t: &Arc<TaskEntry>, seg_detail: usize, check_path: bool) -> TaskView {
-    let sh = t.shared();
-    let r = t.rec.lock();
+fn record_view(r: &TaskRecord, seg_detail: usize) -> TaskView {
     let mut v = TaskView {
         id: r.id,
         filename: if r.filename.is_empty() { r.spec.url.clone() } else { r.filename.clone() },
@@ -1140,7 +1313,12 @@ pub(crate) fn view_of(t: &Arc<TaskEntry>, seg_detail: usize, check_path: bool) -
             }
         }
     }
-    drop(r);
+    v
+}
+
+pub(crate) fn view_of(t: &Arc<TaskEntry>, seg_detail: usize, check_path: bool) -> TaskView {
+    let sh = t.shared();
+    let mut v = record_view(&t.rec.lock(), seg_detail);
     // Filesystem calls can block on disconnected shares. Never hold the
     // task lock while checking a path.
     v.file_missing = v.status == Status::Completed && v.path.as_ref().is_none_or(|p| check_path && !p.exists());

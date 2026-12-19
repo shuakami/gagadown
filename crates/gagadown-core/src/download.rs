@@ -177,10 +177,30 @@ pub fn unique_path(dir: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
     let mut i = 0;
     loop {
         let cand = if i == 0 { dir.join(name) } else { dir.join(format!("{stem} ({i}){ext}")) };
-        if !cand.exists() && !part_path(&cand).exists() && !taken.contains(&cand) {
+        if !taken.contains(&cand) && !cand.exists() && !part_path(&cand).exists() {
             return cand;
         }
         i += 1;
+    }
+}
+
+// Disk probes may take seconds on an offline volume. Only serialize the
+// in-memory name reservation, never the filesystem work or a whole record.
+fn reserve_path(inner: &Inner, entry: &TaskEntry, dir: &Path, name: &str) -> PathBuf {
+    let id = entry.rec.lock().id;
+    let mut taken = Vec::new();
+    loop {
+        let path = unique_path(dir, name, &taken);
+        let _reservation = inner.path_lock.lock();
+        if inner.path_taken(id, &path) {
+            taken = inner.taken_paths(id);
+            continue;
+        }
+        entry.with(|r| {
+            r.filename = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            r.path = Some(path.clone());
+        });
+        return path;
     }
 }
 
@@ -317,31 +337,28 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
             || (rec.etag.is_some() && info.etag.is_some() && rec.etag != info.etag)
             || (rec.etag.is_none() && rec.last_modified.is_some() && info.last_modified.is_some() && rec.last_modified != info.last_modified));
 
-    // Decide paths.
-    let taken = inner.taken_paths(rec.id);
-    let (final_path, part) = {
-        let mut r = entry.rec.lock();
-        if r.filename.is_empty() {
-            r.filename = info.filename.clone().unwrap_or_else(|| "download".into());
-        }
-        r.filename = sanitize_filename(&r.filename);
-        let path = match &r.path {
-            Some(p) => p.clone(),
-            None => {
-                let p = unique_path(&r.dir, &r.filename, &taken);
-                r.filename = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                r.path = Some(p.clone());
-                p
-            }
+    let target = entry.clone();
+    let engine = inner.clone();
+    let suggested = info.filename.clone();
+    let (final_path, part, has_partial) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let (path, dir, name, resuming) = {
+            let r = target.rec.lock();
+            let name = if r.filename.is_empty() { suggested.as_deref().unwrap_or("download") } else { &r.filename };
+            (r.path.clone(), r.dir.clone(), sanitize_filename(name), r.remaining.is_some())
         };
+        let path = path.unwrap_or_else(|| reserve_path(&engine, &target, &dir, &name));
         let part = part_path(&path);
-        if let Some(d) = part.parent() {
-            let _ = std::fs::create_dir_all(d);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
         }
-        if changed || !ranges || !part.exists() {
-            if changed {
-                tracing::info!("resource changed, restarting");
-            }
+        if let Some(cache) = part.parent().filter(|p| Some(*p) != path.parent()) {
+            std::fs::create_dir_all(cache)?;
+        }
+        let has_partial = resuming && ranges && !changed && part.try_exists()?;
+        Ok((path, part, has_partial))
+    }).await.map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))??;
+    let remaining = entry.with(|r| {
+        if !has_partial {
             r.remaining = None;
         }
         r.size = info.size;
@@ -351,29 +368,16 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
         r.content_type = info.content_type.clone();
         r.final_url = Some(info.final_url.clone());
         r.route = Some(route.name.clone());
-        (path, part)
-    };
+        r.remaining.clone()
+    });
     if changed {
         entry.log(tr("远端文件已变化，从头下载"));
     }
-    if let Some(dir) = final_path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-
-    let remaining = entry.rec.lock().remaining.clone();
     let need = match (&remaining, info.size) {
         (Some(rem), _) => rem.iter().map(|(a, b)| b - a).sum(),
         (None, Some(s)) => s,
         _ => 0,
     };
-    if let Some(dir) = final_path.parent() {
-        if let Ok(avail) = fs4::available_space(dir) {
-            if avail < need + 16 * 1024 * 1024 {
-                return Err(DlError::new(ErrorKind::DiskFull, trf("需要 {0} MB，可用 {1} MB", &[&(need >> 20), &(avail >> 20)])));
-            }
-        }
-    }
-
     let fresh = remaining.is_none();
     // Large preallocations can block for minutes. Keep them off Tokio's worker
     // threads, and await their completion even after cancellation so remove()
@@ -381,7 +385,15 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
     let part_for_open = part.clone();
     let allocation_size = info.size;
     let writeback = cfg!(windows) && settings.sync_on_complete && allocation_size.is_none_or(|n| n > WRITEBACK_INTERVAL);
-    let (file, sync_handle) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+    let disk_dir = final_path.parent().map(Path::to_path_buf);
+    let (file, sync_handle) = tokio::task::spawn_blocking(move || -> DlResult<_> {
+        if let Some(dir) = disk_dir.as_deref() {
+            if let Ok(avail) = fs4::available_space(dir) {
+                if avail < need + 16 * 1024 * 1024 {
+                    return Err(DlError::new(ErrorKind::DiskFull, trf("需要 {0} MB，可用 {1} MB", &[&(need >> 20), &(avail >> 20)])));
+                }
+            }
+        }
         let file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(fresh).open(&part_for_open)?;
         if fresh {
             set_sparse(&file);
@@ -502,21 +514,21 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
     }
     drop(ctx);
     drop(file);
-    let mut final_path = final_path;
-    if final_path.exists() {
-        let dir = final_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let name = final_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let taken = inner.taken_paths(rec.id);
-        final_path = unique_path(&dir, &name, &taken);
-        entry.with(|r| {
-            r.filename = final_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            r.path = Some(final_path.clone());
-        });
-    }
-    if std::fs::rename(&part, &final_path).is_err() {
-        std::fs::copy(&part, &final_path)?;
-        let _ = std::fs::remove_file(&part);
-    }
+    let engine = inner.clone();
+    let target = entry.clone();
+    let final_path = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let mut path = final_path;
+        if path.try_exists()? {
+            let dir = path.parent().unwrap_or(Path::new(""));
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            path = reserve_path(&engine, &target, dir, &name);
+        }
+        if std::fs::rename(&part, &path).is_err() {
+            std::fs::copy(&part, &path)?;
+            let _ = std::fs::remove_file(&part);
+        }
+        Ok(path)
+    }).await.map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))??;
 
     if let Some(expect) = rec.sha256.clone().filter(|s| !s.is_empty()) {
         sh.set_phase(Phase::Verifying);
@@ -1238,6 +1250,39 @@ mod tests {
         assert_eq!(ctl.best_target, 8);
         sh.target.store(8, Ordering::Relaxed);
         assert_eq!(ctl.step(&sh, 10e6, 1, 0.0), 4);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_probes_reserve_distinct_paths_before_writing() {
+        use crate::{AddRequest, Engine};
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(Some(dir.path().join("state"))).unwrap();
+        for n in 0..6 {
+            engine.add(AddRequest {
+                url: format!("https://example.org/{n}/same.bin"),
+                start_paused: true,
+                ..Default::default()
+            }, None).unwrap();
+        }
+        let entries = engine.inner.tasks.read().clone();
+        let barrier = Arc::new(std::sync::Barrier::new(entries.len()));
+        let mut jobs = tokio::task::JoinSet::new();
+        for entry in entries {
+            let inner = engine.inner.clone();
+            let root = dir.path().to_owned();
+            let ready = barrier.clone();
+            jobs.spawn_blocking(move || {
+                ready.wait();
+                reserve_path(&inner, &entry, &root, "same.bin")
+            });
+        }
+        let mut paths = std::collections::HashSet::new();
+        while let Some(path) = jobs.join_next().await {
+            assert!(paths.insert(path.unwrap()));
+        }
+        assert_eq!(paths.len(), 6);
+        engine.shutdown().await;
     }
 
     #[test]

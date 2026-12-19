@@ -105,7 +105,7 @@ fn items(v: &TaskView) -> Vec<Item> {
 }
 
 impl TaskMenu {
-    pub(crate) fn is_current(&self, views: &[TaskView]) -> bool {
+    pub(crate) fn is_current(&self, views: &[Arc<TaskView>]) -> bool {
         views
             .iter()
             .any(|v| v.id == self.id && v.status == self.status && v.file_missing == self.missing)

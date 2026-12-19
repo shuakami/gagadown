@@ -442,9 +442,44 @@ fn tool(
         .p_0()
         .bg(rgba(0))
 }
+// Only changes to list membership, metadata or the search text require a
+// new index. Progress and animation frames reuse these immutable row lists.
+pub(super) struct DownloadRows {
+    query: String,
+    indices: [Vec<usize>; 3],
+    ids: [Arc<[Uuid]>; 3],
+}
+
+impl DownloadRows {
+    fn build(views: &[Arc<TaskView>], query: &str) -> Self {
+        let mut indices: [Vec<usize>; 3] = Default::default();
+        let needle = query.to_lowercase();
+        let filter = !needle.is_empty() && !needle.contains("://");
+        for (i, v) in views.iter().enumerate() {
+            if filter && !v.filename.to_lowercase().contains(&needle) && !v.host.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let group = match v.status {
+                Status::Failed => 1,
+                Status::Completed => 2,
+                _ => 0,
+            };
+            indices[group].push(i);
+        }
+        // Completed tasks already follow snapshot order (newest finish first).
+        for rows in &mut indices[..2] {
+            rows.sort_by_key(|&i| std::cmp::Reverse(views[i].created_at));
+        }
+        let ids = std::array::from_fn(|g| {
+            if g == 0 { Arc::default() } else { indices[g].iter().map(|&i| views[i].id).collect() }
+        });
+        Self { query: query.to_owned(), indices, ids }
+    }
+}
+
 #[derive(Clone)]
 enum RemoveTarget {
-    Group(Vec<Uuid>),
+    Group(Arc<[Uuid]>),
     Trash,
 }
 
@@ -584,9 +619,15 @@ impl Desktop {
                 {
                     self.anim.mark_welcome_transition();
                 }
-                for id in ids {
-                    self.remove(id, mode);
+                if self.selected.is_some_and(|id| ids.contains(&id)) {
+                    self.selected = None;
                 }
+                let engine = self.engine.clone();
+                let tx = self.tx.clone();
+                self.rt.spawn(async move {
+                    engine.remove_many(&ids, mode).await;
+                    let _ = tx.try_send(Signal::Refresh);
+                });
             }
             RemoveTarget::Trash => {
                 let engine = self.engine.clone();
@@ -1608,7 +1649,7 @@ impl Desktop {
             )
     }
     fn downloads(&self, p: Pal, window: &Window, cx: &Cx) -> Div {
-        let input = self.input.read(cx).content.trim().to_lowercase();
+        let input = self.input.read(cx).content.trim();
         let mut page = col().flex_shrink_0();
         if self.views.is_empty() && self.handoff_fails.is_empty() {
             let options = lang_options();
@@ -1708,12 +1749,11 @@ impl Desktop {
                 )
                 .child(picker);
         }
-        let matches = |v: &&TaskView| {
-            input.is_empty()
-                || input.contains("://")
-                || v.filename.to_lowercase().contains(&input)
-                || v.host.to_lowercase().contains(&input)
-        };
+        let mut cache = self.rows.borrow_mut();
+        if cache.as_ref().is_some_and(|rows| rows.query != input) {
+            cache.take();
+        }
+        let groups = cache.get_or_insert_with(|| DownloadRows::build(&self.views, input));
 
         // Keep off-screen rows out of layout and hit testing during menu animations.
         // The two spacers preserve the scroll extent, including animated group heights.
@@ -1721,26 +1761,10 @@ impl Desktop {
         let viewport = f32::from(window.viewport_size().height);
         let mut y = 0.;
         for (group, label) in ["下载中", "失败", "已完成"].into_iter().enumerate() {
-            let mut rows: Vec<_> = self
-                .views
-                .iter()
-                .filter(matches)
-                .filter(|v| match v.status {
-                    Status::Failed => group == 1,
-                    Status::Completed => group == 2,
-                    _ => group == 0,
-                })
-                .collect();
+            let rows = &groups.indices[group];
             if rows.is_empty() && group == 1 {
                 continue;
             }
-            rows.sort_by_key(|v| {
-                std::cmp::Reverse(if group == 2 {
-                    v.finished_at.unwrap_or(v.created_at)
-                } else {
-                    v.created_at
-                })
-            });
             let group_open = !self.collapsed[group];
             let group_t = self
                 .anim
@@ -1784,7 +1808,7 @@ impl Desktop {
                                 a.refresh(cx);
                             }));
                     }
-                    let ids: Vec<_> = rows.iter().map(|v| v.id).collect();
+                    let ids = groups.ids[group].clone();
                     header = header.child(remove_button(
                         cx,
                         ("clear", group),
@@ -1825,7 +1849,8 @@ impl Desktop {
             } else {
                 (0xebebeb, 0xf4f4f4)
             };
-            for &v in &rows[visible.clone()] {
+            for &index in &rows[visible.clone()] {
+                let v = &self.views[index];
                 let id = v.id;
                 let mut actions = row().gap_1().justify_end();
                 for (label, action) in task_menu::quick_actions(v) {

@@ -542,11 +542,12 @@ struct Desktop {
     dismissed: HashSet<Uuid>,
     cancelled: HashSet<Uuid>,
     handoff_fails: Vec<Handoff>,
-    views: Vec<TaskView>,
+    views: Vec<Arc<TaskView>>,
+    rows: std::cell::RefCell<Option<ui::DownloadRows>>,
     loading_views: bool,
     checking_files: bool,
     checked_files_at: Option<Instant>,
-    missing_files: HashMap<Uuid, std::path::PathBuf>,
+    missing_files: Arc<HashMap<Uuid, std::path::PathBuf>>,
     refresh_pending: bool,
     deleted: Vec<DeletedRecord>,
     page: Page,
@@ -625,10 +626,11 @@ impl Desktop {
             cancelled: HashSet::new(),
             handoff_fails: Vec::new(),
             views: Vec::new(),
+            rows: Default::default(),
             loading_views: false,
             checking_files: false,
             checked_files_at: None,
-            missing_files: HashMap::new(),
+            missing_files: Default::default(),
             refresh_pending: false,
             deleted: Vec::new(),
             page: Page::Downloads,
@@ -666,8 +668,8 @@ impl Desktop {
         }
     }
 
-    fn snapshot(engine: &Engine) -> Vec<TaskView> {
-        let mut views = engine.progress_views(120);
+    fn snapshot(engine: &Engine, missing: &HashMap<Uuid, std::path::PathBuf>) -> Vec<Arc<TaskView>> {
+        let mut views = engine.desktop_views(120, missing);
         views.sort_by_key(|v| std::cmp::Reverse(v.finished_at.unwrap_or(v.created_at)));
         views
     }
@@ -691,7 +693,8 @@ impl Desktop {
         // Keep only one progress snapshot in flight.
         self.loading_views = true;
         let engine = self.engine.clone();
-        let read = self.rt.spawn_blocking(move || Self::snapshot(&engine));
+        let missing = self.missing_files.clone();
+        let read = self.rt.spawn_blocking(move || Self::snapshot(&engine, &missing));
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |app, cx| {
@@ -708,7 +711,7 @@ impl Desktop {
         .detach();
     }
 
-    fn apply_views(&mut self, mut views: Vec<TaskView>, cx: &mut Context<Self>) {
+    fn apply_views(&mut self, mut views: Vec<Arc<TaskView>>, cx: &mut Context<Self>) {
         if !self.checking_files
             && self.checked_files_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
             && views.iter().any(|v| v.status == Status::Completed)
@@ -726,41 +729,46 @@ impl Desktop {
                 let _ = this.update(cx, |app, cx| {
                     app.checking_files = false;
                     app.checked_files_at = Some(Instant::now());
-                    if let Ok(missing) = result && missing != app.missing_files {
-                        app.missing_files = missing;
+                    if let Ok(missing) = result && missing != *app.missing_files {
+                        app.missing_files = Arc::new(missing);
                         app.refresh(cx);
                     }
                 });
             }).detach();
         }
         if let Some(mock) = &self.mock_preview {
-            views.insert(0, mock.view(Instant::now()));
+            views.insert(0, Arc::new(mock.view(Instant::now())));
         }
         for v in &mut views {
-            if v.status == Status::Completed && !self.missing_files.is_empty() {
-                v.file_missing = v.path.as_ref().is_none_or(|p| self.missing_files.get(&v.id) == Some(p));
+            if v.status == Status::Completed {
+                continue;
             }
             if !v.history.is_empty() {
                 self.speed_history.insert(v.id, v.history.clone());
             } else if v.status == Status::Paused
                 && let Some(cached) = self.speed_history.get(&v.id)
             {
-                v.history = cached.clone();
-            } else if v.status == Status::Completed {
+                Arc::make_mut(v).history = cached.clone();
+            }
+        }
+        let rows_changed = self.views.len() != views.len() || self.views.iter().zip(&views).any(|(a, b)| {
+            !Arc::ptr_eq(a, b) && (a.id != b.id || a.status != b.status || a.filename != b.filename
+                || a.host != b.host || a.finished_at != b.finished_at || a.created_at != b.created_at)
+        });
+        #[cfg(windows)]
+        let icons_changed = rows_changed || self.page == Page::Trash || self.views.iter().zip(&views).any(|(a, b)| {
+            !Arc::ptr_eq(a, b) && (a.path != b.path || a.file_missing != b.file_missing)
+        });
+        self.views = views;
+        if rows_changed {
+            self.rows.get_mut().take();
+            let live_ids: HashSet<Uuid> = self.views.iter().map(|v| v.id).collect();
+            self.anim.prune_tasks(&live_ids);
+            self.speed_history.retain(|id, _| live_ids.contains(id));
+            for v in self.views.iter().filter(|v| v.status == Status::Completed) {
                 self.speed_history.remove(&v.id);
             }
         }
-        #[cfg(windows)]
-        let icons_changed = self.page == Page::Trash
-            || self.views.len() != views.len()
-            || self.views.iter().zip(&views).any(|(a, b)| {
-                a.id != b.id || a.filename != b.filename || a.path != b.path
-                    || a.status != b.status || a.file_missing != b.file_missing
-            });
-        self.views = views;
-        let live_ids: HashSet<Uuid> = self.views.iter().map(|v| v.id).collect();
-        self.speed_history.retain(|id, _| live_ids.contains(id));
-        self.anim.prune_tasks(&live_ids);
         if self.task_menu.as_ref().is_some_and(|m| !m.is_current(&self.views)) {
             self.task_menu = None;
         }
@@ -799,9 +807,12 @@ impl Desktop {
                 self.geo.insert(host.clone(), None);
                 let tx = self.tx.clone();
                 self.rt.spawn(async move {
-                    let result = match reqwest::Client::builder().timeout(Duration::from_secs(8)).build() {
-                        Ok(c) => uapi(&c, &host).await,
-                        Err(_) => None,
+                    static CLIENT: std::sync::LazyLock<Option<reqwest::Client>> = std::sync::LazyLock::new(|| {
+                        reqwest::Client::builder().timeout(Duration::from_secs(8)).build().ok()
+                    });
+                    let result = match CLIENT.as_ref() {
+                        Some(c) => uapi(c, &host).await,
+                        None => None,
                     };
                     let _ = tx.send(Signal::Geo(host, result)).await;
                 });
@@ -1167,7 +1178,7 @@ fn main() {
     if !silent {
         let source = engine.clone();
         rt.spawn_blocking(move || {
-            let _ = initial_tx.send(Desktop::snapshot(&source));
+            let _ = initial_tx.send(Desktop::snapshot(&source, &HashMap::new()));
         });
     }
     application(&st).with_quit_mode(QuitMode::Explicit).run(move |cx| {
@@ -1187,14 +1198,15 @@ fn main() {
             tracing::warn!("CJK fallback: {err}");
         }
         let model = cx.new(|cx| Desktop::new(app_engine, api_error, tx, cx));
+        let mut loaded = false;
         model.update(cx, |app, cx| {
             if !silent || app.tray.is_none() {
                 if let Ok(views) = initial_rx.try_recv() {
                     app.apply_views(views, cx);
+                    loaded = true;
                 }
                 app.show_main(cx);
             }
-            app.refresh(cx);
         });
         let ticker = model.clone();
         let watchdog = diagnostics::watchdog(engine_dir);
@@ -1203,7 +1215,9 @@ fn main() {
                 let _ = watchdog.try_send(());
                 let delay = cx.update(|cx| {
                     ticker.update(cx, |app, cx| {
-                        if !app.loading_views {
+                        // Avoid requesting the initial snapshot up to three
+                        // times while the first window and ticker start.
+                        if !std::mem::take(&mut loaded) && !app.loading_views {
                             app.refresh(cx);
                         }
                         if (app.main.is_some() || !app.popups.is_empty())

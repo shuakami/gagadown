@@ -63,17 +63,23 @@ pub mod win {
     }
 
     pub fn set_autostart(on: bool) {
-        let Ok((k, _)) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-            .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
-        else {
-            return;
-        };
-        if on {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = k.set_value("GaGaDown", &format!("\"{}\" --autostart", exe.display()));
-            }
+        let root = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        let desired = if on {
+            let Ok(exe) = std::env::current_exe() else { return };
+            Some(format!("\"{}\" --autostart", exe.display()))
         } else {
-            let _ = k.delete_value("GaGaDown");
+            None
+        };
+        if root.open_subkey(RUN).and_then(|k| k.get_value::<String, _>("GaGaDown")).ok() == desired {
+            return;
+        }
+        if let Ok((k, _)) = root.create_subkey(RUN) {
+            if let Some(value) = desired {
+                let _ = k.set_value("GaGaDown", &value);
+            } else {
+                let _ = k.delete_value("GaGaDown");
+            }
         }
     }
 

@@ -104,10 +104,14 @@ impl RouteManager {
     pub fn update_settings(&self, s: ProxySettings) -> DlResult<()> {
         *self.settings.write() = s;
         self.cache.lock().clear();
+        self.probes.lock().clear();
         self.rebuild()
     }
 
     pub fn set_detected(&self, list: Vec<String>) -> DlResult<()> {
+        if *self.detected.read() == list && !self.settings.read().use_system {
+            return Ok(());
+        }
         *self.detected.write() = list;
         self.rebuild()
     }
@@ -118,11 +122,24 @@ impl RouteManager {
 
     fn rebuild(&self) -> DlResult<()> {
         let s = self.settings.read().clone();
-        let mut out = vec![Arc::new(Route { name: tr(DIRECT).into(), proxy: None, client: build_client(None, false)? })];
+        // Discovery changes only a subset of the routes. Preserve the
+        // connection pools of unchanged routes, including direct downloads.
+        let previous = self.routes.read().clone();
+        let direct = match previous.first() {
+            Some(route) if route.name == tr(DIRECT) => route.clone(),
+            _ => Arc::new(Route { name: tr(DIRECT).into(), proxy: None, client: build_client(None, false)? }),
+        };
+        let mut out = vec![direct];
         let mut seen: Vec<String> = Vec::new();
         let mut push = |name: String, p: Option<String>, system: bool, out: &mut Vec<Arc<Route>>| {
             let key = p.clone().unwrap_or_else(|| name.clone());
             if seen.contains(&key) {
+                return;
+            }
+            // The OS can change its proxy without changing the route label.
+            if let Some(route) = previous.iter().skip(1).find(|r| !system && r.name == name && r.proxy == p) {
+                seen.push(key);
+                out.push(route.clone());
                 return;
             }
             match build_client(p.as_deref(), system) {
@@ -160,13 +177,16 @@ impl RouteManager {
 
     pub fn ordered(&self, exclude: Option<&str>) -> Vec<Arc<Route>> {
         let mode = self.settings.read().mode;
-        let all = self.routes.read().clone();
-        let (direct, proxies): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.name == tr(DIRECT));
+        // Rebuild always puts the direct connection first. Localized
+        // display labels can change while the process is running.
+        let all = self.routes.read();
+        let direct = all.first().cloned();
+        let proxies = all.iter().skip(1).cloned();
         let mut v = match mode {
             ProxyMode::DirectThenProxy => direct.into_iter().chain(proxies).collect::<Vec<_>>(),
-            ProxyMode::DirectOnly => direct,
-            ProxyMode::ProxyThenDirect => proxies.into_iter().chain(direct).collect(),
-            ProxyMode::ProxyOnly => proxies,
+            ProxyMode::DirectOnly => direct.into_iter().collect(),
+            ProxyMode::ProxyThenDirect => proxies.chain(direct).collect(),
+            ProxyMode::ProxyOnly => proxies.collect(),
         };
         if let Some(x) = exclude {
             if v.len() > 1 {
@@ -210,17 +230,17 @@ impl RouteManager {
     /// Find a working route for `url` and probe it. Routes race with staggered starts; the
     /// first success wins, a fast failure immediately releases the next candidate.
     pub async fn resolve(&self, spec: &RequestSpec, url: &str, ua: &str, exclude: Option<&str>) -> DlResult<(Arc<Route>, ProbeInfo)> {
-        let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(|s| s.to_string())).unwrap_or_default();
         let timeout = Duration::from_secs(20);
         if exclude.is_none() {
             let hit = self.probes.lock().remove(url).filter(|v| v.2.elapsed() < Duration::from_secs(20));
             if let Some((name, info, _)) = hit {
-                let r = self.routes.read().iter().find(|r| r.name == name).cloned();
+                let r = self.ordered(None).into_iter().find(|r| r.name == name);
                 if let Some(r) = r {
                     return Ok((r, info));
                 }
             }
         }
+        let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(|s| s.to_string())).unwrap_or_default();
         // A previously fast route may now stall. Give it the first attempt
         // but keep the same hedge deadline and never retry it twice.
         let mut routes = self.ordered(exclude);
@@ -344,4 +364,27 @@ pub async fn verify_proxy(p: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProxyMode;
+
+    #[test]
+    fn proxy_discovery_keeps_warm_connections_and_respects_mode() {
+        let mut settings = ProxySettings::default();
+        settings.use_system = false;
+        settings.auto_detect = true;
+        settings.mode = ProxyMode::DirectOnly;
+        let routes = RouteManager::new(settings.clone()).unwrap();
+        let direct = routes.ordered(None).pop().unwrap();
+        routes.set_detected(vec!["http://127.0.0.1:12340".into()]).unwrap();
+        assert!(Arc::ptr_eq(&direct, &routes.ordered(None)[0]));
+        let proxy = routes.all_routes()[1].clone();
+        settings.mode = ProxyMode::ProxyOnly;
+        routes.update_settings(settings).unwrap();
+        assert_eq!(routes.ordered(None).len(), 1);
+        assert!(Arc::ptr_eq(&proxy, &routes.ordered(None)[0]));
+    }
 }

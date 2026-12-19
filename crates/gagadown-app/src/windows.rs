@@ -97,6 +97,8 @@ impl Desktop {
             rect.origin.y += offset;
             WindowBounds::Windowed(rect)
         };
+        static WINDOW_ICON: std::sync::LazyLock<Option<Arc<image::RgbaImage>>> =
+            std::sync::LazyLock::new(|| image::RgbaImage::from_raw(256, 256, ICON.to_vec()).map(Arc::new));
         let options = WindowOptions {
             window_bounds: Some(bounds),
             window_min_size: Some(if main {
@@ -114,7 +116,7 @@ impl Desktop {
                 ..Default::default()
             }),
             app_id: Some(update::APP_ID.into()),
-            icon: image::RgbaImage::from_raw(256, 256, ICON.to_vec()).map(Arc::new),
+            icon: WINDOW_ICON.clone(),
             ..Default::default()
         };
         let desktop = cx.entity();
