@@ -1355,9 +1355,10 @@ impl Desktop {
             .anim
             .spring(anim::AnimKey::TaskSpeed(v.id), v.speed as f32, 20.0, 0.0)
             .max(0.0) as f64;
+        let transferring = matches!(v.phase, Some(Phase::Downloading) | None);
         let mut stats = row().gap_0().mt(px(12.));
         for (name, value) in [
-            ("网络", speed(net)),
+            ("网络", if transferring { speed(net) } else { "—".into() }),
             ("峰值", speed(v.speed.max(peak as f64))),
             ("连接", format!("{} / {}", v.connections, v.target)),
         ] {
@@ -1371,8 +1372,14 @@ impl Desktop {
         }
         let paused = v.status == Status::Paused;
         let id = v.id;
+        let status = match (paused, v.phase) {
+            (true, _) => tr("已暂停").to_owned(),
+            (_, Some(Phase::Downloading) | None) => tr("正在下载").to_owned(),
+            _ => meta_line(v, &p).0,
+        };
         let eta = v
             .eta_secs
+            .filter(|_| transferring)
             .map(|n| trf("剩余时间 {}", &[&dur(n)]))
             .unwrap_or_default();
         let (bar, f) = progress_bar(v, p, &self.anim, 5.);
@@ -1397,7 +1404,7 @@ impl Desktop {
                     .mt_2()
                     .justify_between()
                     .text_size(px(12.))
-                    .child(tr(if paused { "已暂停" } else { "正在下载" }))
+                    .child(status)
                     .child(p.sub(amount).text_size(px(12.))),
             )
             .child(bar)
@@ -2152,7 +2159,7 @@ impl Desktop {
                         .max(0.0) as f64,
                 );
                 let meta = match v.status {
-                    Status::Running => match v.eta_secs {
+                    Status::Running if matches!(v.phase, Some(Phase::Downloading) | None) => match v.eta_secs {
                         Some(e) => trf("{}   剩余 {}   {} 连接", &[&sp, &dur(e), &v.connections]),
                         None => trf("{}   {} 连接", &[&sp, &v.connections]),
                     },

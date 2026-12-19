@@ -12,15 +12,16 @@ pub struct Seg {
     pub end: u64,
     pub worker: Option<u32>,
     pub claimed_at: Option<Instant>,
+    /// Only one speculative reconnect per range. Further failures use normal retries.
+    pub reassigned: bool,
+    pub interrupt: tokio_util::sync::CancellationToken,
     pub window: u64,
     pub speed: f64,
-    /// Set by the controller to make a straggler drop its connection and re-claim.
-    pub abort: bool,
 }
 
 impl Seg {
     fn new(start: u64, done: u64, end: u64) -> Self {
-        Self { start, pos: done, done, end, worker: None, claimed_at: None, window: 0, speed: 0.0, abort: false }
+        Self { start, pos: done, done, end, worker: None, claimed_at: None, reassigned: false, interrupt: Default::default(), window: 0, speed: 0.0 }
     }
     pub fn left(&self) -> u64 {
         self.end.saturating_sub(self.pos)
@@ -108,7 +109,7 @@ impl Table {
 
     pub fn has_work(&self, min_split: u64) -> bool {
         self.segs.iter().any(|s| s.worker.is_none() && !s.finished())
-            || self.segs.iter().any(|s| s.worker.is_some() && s.left() >= 2 * min_split)
+            || self.segs.iter().any(|s| s.worker.is_some() && !s.interrupt.is_cancelled() && s.left() >= 2 * min_split)
     }
 
     pub fn claim(&mut self, worker: u32, min_split: u64) -> Option<usize> {
@@ -125,23 +126,31 @@ impl Table {
             s.worker = Some(worker);
             s.pos = s.done;
             s.claimed_at = Some(now);
-            s.abort = false;
+            if s.interrupt.is_cancelled() {
+                s.interrupt = Default::default();
+            }
             s.window = 0;
             s.speed = 0.0;
             return Some(i);
         }
-        // Steal: split the busy segment with the largest tail. Slow segments get split
-        // first when sizes tie because they will take the longest to drain.
+        // Unsampled connections are still warming up. Treat them as typical
+        // rather than 1 byte/s, or every steal recursively splits a new request.
+        let mut total = 0.0;
+        let mut sampled = 0;
+        for s in &self.segs {
+            if s.worker.is_some() && s.speed > 0.0 {
+                total += s.speed;
+                sampled += 1;
+            }
+        }
+        let average = if sampled == 0 { 1.0 } else { total / sampled as f64 };
+        let drain_time = |s: &Seg| s.left() as f64 / if s.speed > 0.0 { s.speed } else { average };
         let victim = self
             .segs
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.worker.is_some() && s.left() >= 2 * min_split)
-            .max_by(|(_, a), (_, b)| {
-                let ta = a.left() as f64 / a.speed.max(1.0);
-                let tb = b.left() as f64 / b.speed.max(1.0);
-                ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .filter(|(_, s)| s.worker.is_some() && !s.interrupt.is_cancelled() && s.left() >= 2 * min_split)
+            .max_by(|(_, a), (_, b)| drain_time(a).total_cmp(&drain_time(b)))
             .map(|(i, _)| i)?;
         let v = &mut self.segs[victim];
         let mut mid = v.pos + v.left() / 2;
@@ -164,7 +173,7 @@ impl Table {
         let take = (len as u64).min(s.left()) as usize;
         s.pos += take as u64;
         s.window += take as u64;
-        Reserve { take, complete: s.pos >= s.end, abort: s.abort }
+        Reserve { take, complete: s.pos >= s.end, abort: s.interrupt.is_cancelled() }
     }
 
     pub fn commit(&mut self, idx: usize, n: u64) {
@@ -177,7 +186,6 @@ impl Table {
         s.worker = None;
         s.pos = s.done;
         s.claimed_at = None;
-        s.abort = false;
         s.speed = 0.0;
     }
 
@@ -225,6 +233,20 @@ mod tests {
         assert_eq!(ranges.last().unwrap().1, t.size);
         let r = t.reserve(c, 1 << 30);
         assert!(r.complete);
+    }
+
+    #[test]
+    fn new_range_is_not_mistaken_for_the_slowest_worker() {
+        let mut t = Table::fresh(32 << 20, 2, ALIGN);
+        let a = t.claim(1, ALIGN).unwrap();
+        let b = t.claim(2, ALIGN).unwrap();
+        t.segs[a].speed = 1e6;
+        t.segs[b].speed = 8e6;
+        let fresh = t.claim(3, ALIGN).unwrap();
+        let before = t.segs[fresh].left();
+        t.claim(4, ALIGN).unwrap();
+        assert_eq!(t.segs[a].left(), 4 << 20);
+        assert_eq!(t.segs[fresh].left(), before);
     }
 
     #[test]

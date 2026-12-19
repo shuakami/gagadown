@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub const PART_EXT: &str = "fdpart";
+const WRITEBACK_INTERVAL: u64 = 128 << 20;
 const FLUSH_AT: usize = 4 * 1024 * 1024;
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 const STALL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -68,6 +69,9 @@ impl Shared {
     }
 
     pub fn set_phase(&self, p: Phase) {
+        if p != Phase::Downloading {
+            self.speed.store(0, Ordering::Relaxed);
+        }
         self.phase.store(p as u8, Ordering::Relaxed);
     }
 
@@ -201,6 +205,7 @@ struct Ctx {
     min_split: u64,
     latency_ms: u64,
     retries: u32,
+    finished: CancellationToken,
     /// Largest byte range one request may ask for; the rest of the segment is re-requested.
     max_req: Option<u64>,
 }
@@ -214,19 +219,50 @@ impl Ctx {
         self.entry.log(s);
     }
 
+    fn flush_at(&self) -> usize {
+        ((32 << 20) / self.sh.target.load(Ordering::Relaxed).max(1)).clamp(512 << 10, FLUSH_AT).next_power_of_two()
+    }
+
+    async fn sync_part(file: Arc<File>) -> DlResult<()> {
+        tokio::task::spawn_blocking(move || file.sync_data())
+            .await
+            .map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))??;
+        Ok(())
+    }
+
+    // Large cached writes on Windows can otherwise block the last write or
+    // final FlushFileBuffers for seconds. Drain them during the transfer.
+    async fn writeback(&self, handle: Option<File>) -> DlResult<()> {
+        let Some(handle) = handle else { return Ok(()) };
+        let file = Arc::new(handle);
+        let mut last = self.sh.received.load(Ordering::Relaxed);
+        loop {
+            tokio::select! {
+                _ = self.finished.cancelled() => return Ok(()),
+                _ = self.sh.cancel.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+            let received = self.sh.received.load(Ordering::Relaxed);
+            if received.saturating_sub(last) >= WRITEBACK_INTERVAL {
+                last = received;
+                if let Err(error) = Self::sync_part(file.clone()).await {
+                    self.sh.fail(error.clone());
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     fn eff_min_split(&self) -> u64 {
         // Endgame: as the tail shrinks, allow finer splits so no connection idles.
-        let left = self.sh.table.lock().as_ref().map(|t| t.left_total()).unwrap_or(0);
+        let left = self.sh.table.lock().as_ref().map(|t| t.segs.iter().map(|s| s.left()).sum::<u64>()).unwrap_or(0);
         let target = self.sh.target.load(Ordering::Relaxed).max(1) as u64;
         let base = (left / (target * 4)).clamp(64 * 1024, self.min_split);
-        if self.latency_ms >= 500 {
-            return base;
-        }
         // Avoid handing a fast worker's last bytes to a connection that will
         // still be waiting for its headers when the original would finish.
         let per_stream = self.sh.speed() / self.sh.active.load(Ordering::Relaxed).max(1) as f64;
-        let flight = per_stream * self.latency_ms.min(1000) as f64 / 1000.0;
-        base.max((flight as u64).min(2 << 20))
+        let flight = per_stream * self.latency_ms.clamp(25, 1000) as f64 / 1000.0;
+        base.max((flight as u64).min(4 << 20))
     }
 }
 
@@ -344,7 +380,8 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
     // cannot unlink a file that is still being allocated.
     let part_for_open = part.clone();
     let allocation_size = info.size;
-    let file = tokio::task::spawn_blocking(move || -> std::io::Result<File> {
+    let writeback = cfg!(windows) && settings.sync_on_complete && allocation_size.is_none_or(|n| n > WRITEBACK_INTERVAL);
+    let (file, sync_handle) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         let file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(fresh).open(&part_for_open)?;
         if fresh {
             set_sparse(&file);
@@ -360,7 +397,15 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
                 fs4::FileExt::allocate(&file, size)?;
             }
         }
-        Ok(file)
+        // Synchronous Windows handles serialize writes with FlushFileBuffers.
+        // An independent open lets the workers continue receiving and writing
+        // during checkpoints. The final sync always uses the original handle.
+        let sync_handle = if writeback {
+            std::fs::OpenOptions::new().write(true).open(&part_for_open).ok()
+        } else {
+            None
+        };
+        Ok((file, sync_handle))
     })
     .await
     .map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))??;
@@ -391,6 +436,7 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
         min_split: settings.min_split_size,
         latency_ms: info.latency_ms,
         retries: settings.segment_retries,
+        finished: CancellationToken::new(),
         // Baidu PCS answers 403 (31326) to ranges above ~8 MB for non-member clients.
         max_req: [info.final_url.as_str(), rec.spec.url.as_str()]
             .iter()
@@ -398,53 +444,61 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
             .then_some(4 << 20),
     });
 
-    let size = if ranges {
-        let size = info.size.unwrap_or(0);
-        let host = rec.spec.host();
-        let learned = inner.routes.hosts.lock().get(&host).cloned().unwrap_or_default();
-        let mut cap = settings.max_connections_per_task;
-        if let Some(c) = learned.ceiling {
-            cap = cap.min(c.max(1));
-        }
-        // Baidu PCS blacklists accounts that open many parallel ranges on one file.
-        if is_baidu_pcs_host(&host) {
-            cap = cap.min(8);
-        }
-        // Use smaller first ranges on short, low-latency transfers. Cap the
-        // fan-out for small files and keep configured and learned ceilings.
-        let unit = if info.latency_ms < 80 && size <= 4 << 20 {
-            (settings.min_split_size / 2).max(128 << 10)
-        } else {
-            settings.min_split_size.max(512 << 10)
-        };
-        let by_size = ((size / unit) as usize).max(1);
-        let start = learned.best_conns.max(settings.initial_connections).min(cap).min(by_size);
-        sh.target.store(start.max(1), Ordering::Relaxed);
-        sh.single.store(false, Ordering::Relaxed);
-        {
-            let t = match &remaining {
-                Some(rem) => Table::from_remaining(size, rem),
-                None => Table::fresh(size, start, settings.min_split_size.min(unit)),
+    let transfer = async {
+        let _finished = ctx.finished.clone().drop_guard();
+        let size = if ranges {
+            let size = info.size.unwrap_or(0);
+            let host = rec.spec.host();
+            let learned = inner.routes.hosts.lock().get(&host).cloned().unwrap_or_default();
+            let mut cap = settings.max_connections_per_task;
+            if let Some(c) = learned.ceiling {
+                cap = cap.min(c.max(1));
+            }
+            // Baidu PCS blacklists accounts that open many parallel ranges on one file.
+            if is_baidu_pcs_host(&host) {
+                cap = cap.min(8);
+            }
+            // Use smaller first ranges on short, low-latency transfers. Cap the
+            // fan-out for small files and keep configured and learned ceilings.
+            let unit = if info.latency_ms < 80 && size <= 4 << 20 {
+                (settings.min_split_size / 2).max(128 << 10)
+            } else {
+                settings.min_split_size.max(512 << 10)
             };
-            *sh.table.lock() = Some(t);
-        }
-        sh.set_phase(Phase::Downloading);
-        segmented(ctx.clone(), cap, host).await?;
-        size
-    } else {
-        sh.single.store(true, Ordering::Relaxed);
-        sh.target.store(1, Ordering::Relaxed);
-        sh.set_phase(Phase::Downloading);
-        if info.size.is_some() {
-            *sh.table.lock() = Some(Table::fresh(info.size.unwrap(), 1, u64::MAX / 4));
-        }
-        single_stream(ctx.clone(), info.size).await?
-    };
+            let by_size = ((size / unit) as usize).max(1);
+            // A historical peak may come from a brief burst with too many sockets.
+            let start = settings.initial_connections.min(cap).min(by_size);
+            sh.target.store(start.max(1), Ordering::Relaxed);
+            sh.single.store(false, Ordering::Relaxed);
+            {
+                let t = match &remaining {
+                    Some(rem) => Table::from_remaining(size, rem),
+                    None => Table::fresh(size, start, settings.min_split_size.min(unit)),
+                };
+                *sh.table.lock() = Some(t);
+            }
+            sh.set_phase(Phase::Downloading);
+            segmented(ctx.clone(), cap, host, learned.best_speed).await?;
+            size
+        } else {
+            sh.single.store(true, Ordering::Relaxed);
+            sh.target.store(1, Ordering::Relaxed);
+            sh.set_phase(Phase::Downloading);
+            if info.size.is_some() {
+                *sh.table.lock() = Some(Table::fresh(info.size.unwrap(), 1, u64::MAX / 4));
+            }
+            single_stream(ctx.clone(), info.size).await?
+        };
 
-    sh.set_phase(Phase::Finalizing);
+        sh.set_phase(Phase::Finalizing);
+        Ok::<_, DlError>(size)
+    };
+    // Join even on pause/remove so no background sync outlives the file.
+    let (result, writeback) = tokio::join!(transfer, ctx.writeback(sync_handle));
+    writeback?;
+    let size = result?;
     if settings.sync_on_complete {
-        let f = file.clone();
-        let _ = tokio::task::spawn_blocking(move || f.sync_data()).await;
+        Ctx::sync_part(file.clone()).await?;
     }
     drop(ctx);
     drop(file);
@@ -506,9 +560,13 @@ struct Controller {
 }
 
 impl Controller {
-    /// Throughput hill-climbing: double while it pays (> +8%), then probe +step every few
-    /// windows and keep it only on a real gain. Throttling signals cut by 40% (AIMD).
-    fn step(&mut self, sh: &Shared, speed: f64, throttles: u32) -> usize {
+    fn new(cap: usize, start: usize) -> Self {
+        Self { cap, slow_start: true, last: 0.0, best: 0.0, best_target: start, probing: None, windows: 0, throttles_seen: 0 }
+    }
+
+    /// Grow quickly when far from the previous rate, then try smaller probes.
+    /// Reject probes below an 8% gain and back off immediately on throttling.
+    fn step(&mut self, sh: &Shared, speed: f64, throttles: u32, previous_speed: f64) -> usize {
         let cur = sh.target.load(Ordering::Relaxed);
         self.windows += 1;
         if throttles > self.throttles_seen {
@@ -520,50 +578,43 @@ impl Controller {
             self.best_target = n;
             return n;
         }
+        if let Some(prev) = self.probing.take() {
+            if speed < self.last * 1.08 {
+                self.slow_start = false;
+                return prev;
+            }
+        }
         if speed > self.best {
             self.best = speed;
             self.best_target = cur;
         }
-        if self.slow_start {
-            // No data yet is not evidence that more connections will help.
-            if speed <= 0.0 {
-                return cur;
-            }
-            if self.last == 0.0 {
-                self.last = speed;
-                return (cur * 2).min(self.cap);
-            }
-            if speed > self.last * 1.08 {
-                self.last = speed;
-                return (cur * 2).min(self.cap);
-            }
+        self.last = speed;
+        if cur >= self.cap || (previous_speed > 0.0 && speed >= previous_speed * 0.6) {
             self.slow_start = false;
-            self.last = speed;
-            return self.best_target.max(1);
         }
-        if let Some(prev) = self.probing.take() {
-            if speed > self.last * 1.04 {
-                self.last = speed;
-                return cur;
-            }
-            return prev;
-        }
-        self.last = self.last * 0.7 + speed * 0.3;
-        if self.windows % 3 == 0 && cur < self.cap {
+        let below_peak = speed < previous_speed.max(self.best) * 0.85;
+        if self.slow_start || (self.windows % 3 == 0 && cur < self.cap && below_peak) {
             self.probing = Some(cur);
-            return (cur + (cur / 8).max(2)).min(self.cap);
+            let step = if self.slow_start {
+                // Big jumps are costly on links already delivering several
+                // MiB/s per socket. Retiring a live range takes time.
+                if speed / cur as f64 >= (2 << 20) as f64 { (cur / 4).max(1) } else { cur }
+            } else {
+                (cur / 8).max(2)
+            };
+            return (cur + step).min(self.cap);
         }
         cur
     }
 }
 
-async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
+async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String, previous_speed: f64) -> DlResult<()> {
     let sh = ctx.sh.clone();
     let mut workers = tokio::task::JoinSet::new();
     let mut next_wid: u32 = 0;
-    let mut ctl = Controller { cap, slow_start: true, last: 0.0, best: 0.0, best_target: sh.target.load(Ordering::Relaxed), probing: None, windows: 0, throttles_seen: 0 };
+    let mut ctl = Controller::new(cap, sh.target.load(Ordering::Relaxed));
     // Sample several round trips before scaling up on higher latency links.
-    let ramp = Duration::from_millis(ctx.latency_ms.saturating_mul(2).clamp(40, 1000));
+    let ramp = Duration::from_millis(ctx.latency_ms.saturating_mul(2).clamp(150, 1200));
     let mut tick = tokio::time::interval(ramp.min(Duration::from_millis(50)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_fast = Instant::now();
@@ -572,6 +623,8 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
     let mut last_received = sh.received.load(Ordering::Relaxed);
     let mut window_rx = last_received;
     let mut window_start = Instant::now();
+    let mut peak_per_stream = 0.0_f64;
+    let mut warmed = false;
     let mut stalled_since: Option<Instant> = None;
     let mut ewma = 0.0f64;
 
@@ -609,15 +662,24 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
             Some(_) = workers.join_next(), if !workers.is_empty() => {}
         }
 
-        let done = sh.table.lock().as_ref().map(|t| t.complete()).unwrap_or(true);
-        if done && workers.is_empty() {
+        let (done, received_all) = sh.table.lock().as_ref()
+            .map(|t| (t.complete(), t.segs.iter().all(|s| s.left() == 0)))
+            .unwrap_or((true, true));
+        if done {
+            // All bytes committed. Wake workers sleeping in retry backoff.
+            ctx.finished.cancel();
+            while workers.join_next().await.is_some() {}
             break;
         }
         if sh.cancel.is_cancelled() {
             while workers.join_next().await.is_some() {}
             break;
         }
-        if workers.is_empty() && !done {
+        if received_all {
+            sh.set_phase(Phase::Finalizing);
+            continue;
+        }
+        if workers.is_empty() {
             let has_work = sh.table.lock().as_ref().map(|t| t.has_work(64 * 1024)).unwrap_or(false);
             if !has_work {
                 break;
@@ -649,7 +711,9 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
                 }
                 h.push_back(inst as f32);
             }
-            evict_stragglers(&ctx, dt);
+            // Short transfers can lose all peers before the first tuning window.
+            peak_per_stream = peak_per_stream.max(inst / sh.target.load(Ordering::Relaxed).max(1) as f64);
+            evict_stragglers(&ctx, dt, peak_per_stream);
 
             if inst < 1.0 {
                 let since = *stalled_since.get_or_insert_with(Instant::now);
@@ -672,10 +736,20 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
             let speed = rx.saturating_sub(window_rx) as f64 / window_start.elapsed().as_secs_f64().max(0.001);
             window_rx = rx;
             window_start = Instant::now();
-            let saturated = sh.active.load(Ordering::Relaxed) >= sh.target.load(Ordering::Relaxed);
-            if (saturated && !limited && speed > 0.0) || throttles > ctl.throttles_seen {
-                let n = ctl.step(&sh, speed, throttles);
+            let target = sh.target.load(Ordering::Relaxed);
+            let ready = sh.table.lock().as_ref().is_some_and(|t| {
+                let flowing = t.segs.iter().filter(|s| s.worker.is_some() && (s.window > 0 || s.speed > 0.0)).count();
+                let queued: u64 = t.segs.iter().map(|s| s.pos - s.done).sum();
+                let left = t.left_total().saturating_sub(queued);
+                flowing * 4 >= target * 3 && queued < 32 << 20 && left as f64 > speed * 1.5
+            });
+            // Exclude connection setup from the baseline and each probe.
+            if throttles > ctl.throttles_seen || (ready && warmed && !limited && speed > 0.0) {
+                let n = ctl.step(&sh, speed, throttles, previous_speed);
                 sh.target.store(n.max(1), Ordering::Relaxed);
+                warmed = n == target;
+            } else {
+                warmed = ready;
             }
         }
     }
@@ -704,29 +778,36 @@ async fn segmented(ctx: Arc<Ctx>, cap: usize, host: String) -> DlResult<()> {
     Ok(())
 }
 
-fn evict_stragglers(ctx: &Ctx, dt: f64) {
-    let min_split = ctx.min_split;
+fn evict_stragglers(ctx: &Ctx, dt: f64, recent_rate: f64) {
     let mut g = ctx.sh.table.lock();
     let Some(t) = g.as_mut() else { return };
     let mut speeds = Vec::new();
-    for s in t.segs.iter_mut() {
-        if s.worker.is_some() {
+    for s in &mut t.segs {
+        if s.worker.is_some() && s.left() > 0 {
             let inst = s.window as f64 / dt;
-            s.speed = if s.speed == 0.0 { inst } else { s.speed * 0.5 + inst * 0.5 };
-            s.window = 0;
+            s.speed = if s.speed == 0.0 { inst } else { (s.speed + inst) * 0.5 };
             speeds.push(s.speed);
         }
     }
-    if speeds.len() < 2 {
-        return;
-    }
-    speeds.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let median = speeds[speeds.len() / 2];
-    for s in t.segs.iter_mut() {
+    speeds.sort_by(f64::total_cmp);
+    let median = speeds.get(speeds.len() / 2).copied().unwrap_or_default();
+    let limited = ctx.inner.limiter.rate() != 0;
+    let tail = speeds.len() <= 2 && ctx.sh.target.load(Ordering::Relaxed) > speeds.len();
+    let grace = Duration::from_millis(ctx.latency_ms.saturating_mul(4).clamp(1200, 5000));
+    for s in &mut t.segs {
+        let inst = std::mem::take(&mut s.window) as f64 / dt;
         let age = s.claimed_at.map(|c| c.elapsed()).unwrap_or_default();
-        let stalled = s.speed < 1.0 && median > 64.0 * 1024.0 && age > Duration::from_secs(2);
-        if s.worker.is_some() && (stalled || (age > Duration::from_secs(4) && s.speed < median * 0.20 && s.left() > 4 * min_split)) {
-            s.abort = true;
+        if s.worker.is_none() || s.left() == 0 || s.reassigned || age < grace || limited || s.pos - s.done >= ctx.flush_at() as u64 {
+            continue;
+        }
+        let stalled = inst == 0.0 && median > 64.0 * 1024.0;
+        let slow = age > Duration::from_secs(3) && s.speed < median * 0.20 && s.left() > 4 * ctx.min_split;
+        // A last straggler has no live peers to compare against.
+        let trailing = tail && recent_rate > 0.0 && inst < recent_rate * 0.15
+            && s.left() as f64 > inst * grace.as_secs_f64();
+        if stalled || slow || trailing {
+            s.reassigned = true;
+            s.interrupt.cancel();
         }
     }
 }
@@ -806,51 +887,71 @@ async fn worker(ctx: Arc<Ctx>, wid: u32) -> bool {
                 tokio::select! {
                     _ = tokio::time::sleep(backoff(attempt, e.retry_after)) => {}
                     _ = sh.cancel.cancelled() => return false,
+                    _ = ctx.finished.cancelled() => return false,
                 }
             }
         }
     }
 }
 
-async fn finish_pending(
-    ctx: &Ctx,
-    idx: usize,
-    pending: &mut Option<tokio::task::JoinHandle<DlResult<(Vec<u8>, u64)>>>,
-    spare: &mut Vec<u8>,
-) -> DlResult<()> {
-    if let Some(handle) = pending.take() {
-        let (mut back, n) = handle
-            .await
-            .map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))??;
-        back.clear();
-        *spare = back;
-        if let Some(t) = ctx.sh.table.lock().as_mut() {
-            t.commit(idx, n);
+// Only borrow extra buffers when the previous write hasn't finished. This
+// budget is shared across all transfers, in 64 KiB units, and never blocks
+// a writer. Exhaustion falls back to the usual two-buffer backpressure.
+static WRITE_BACKLOG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(160 * 16);
+
+type WriteHandle = tokio::task::JoinHandle<DlResult<Vec<u8>>>;
+type PendingWrite = Option<WriteHandle>;
+
+async fn join_write(handle: WriteHandle) -> DlResult<Vec<u8>> {
+    handle.await.map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))?
+}
+
+fn start_write(file: Arc<File>, sh: Arc<Shared>, idx: usize, off: u64, data: Vec<u8>) -> WriteHandle {
+    tokio::task::spawn_blocking(move || {
+        write_all_at(&file, &data, off).map_err(|e| DlError::from_io(&e))?;
+        if let Some(t) = sh.table.lock().as_mut() {
+            t.commit(idx, data.len() as u64);
         }
-    }
-    Ok(())
+        Ok(data)
+    })
 }
 
 async fn flush_bg(
     ctx: &Ctx,
     idx: usize,
     buf: &mut Vec<u8>,
-    spare: &mut Vec<u8>,
-    pending: &mut Option<tokio::task::JoinHandle<DlResult<(Vec<u8>, u64)>>>,
+    pending: &mut PendingWrite,
     off: &mut u64,
 ) -> DlResult<()> {
-    finish_pending(ctx, idx, pending, spare).await?;
     if buf.is_empty() {
         return Ok(());
     }
-    let n = buf.len() as u64;
     let write_off = *off;
-    *off += n;
-    let data = std::mem::replace(buf, std::mem::take(spare));
-    let f = ctx.file.clone();
-    *pending = Some(tokio::task::spawn_blocking(move || {
-        write_all_at(&f, &data, write_off).map(|_| (data, n)).map_err(|e| DlError::from_io(&e))
-    }));
+    *off += buf.len() as u64;
+    let file = ctx.file.clone();
+    let sh = ctx.sh.clone();
+    if let Some(prev) = pending.take() {
+        if !prev.is_finished() {
+            let units = buf.capacity().div_ceil(64 << 10) as u32;
+            if let Ok(permit) = WRITE_BACKLOG.try_acquire_many(units) {
+                let data = std::mem::take(buf);
+                // Never let a later write advance the resume offset past a
+                // failed or unfinished write on this range.
+                *pending = Some(tokio::spawn(async move {
+                    let _permit = permit;
+                    drop(join_write(prev).await?);
+                    join_write(start_write(file, sh, idx, write_off, data)).await
+                }));
+                return Ok(());
+            }
+        }
+        let mut spare = join_write(prev).await?;
+        spare.clear();
+        std::mem::swap(buf, &mut spare);
+        *pending = Some(start_write(file, sh, idx, write_off, spare));
+    } else {
+        *pending = Some(start_write(file, sh, idx, write_off, std::mem::take(buf)));
+    }
     Ok(())
 }
 
@@ -858,20 +959,23 @@ async fn flush_all(
     ctx: &Ctx,
     idx: usize,
     buf: &mut Vec<u8>,
-    spare: &mut Vec<u8>,
-    pending: &mut Option<tokio::task::JoinHandle<DlResult<(Vec<u8>, u64)>>>,
+    pending: &mut PendingWrite,
     off: &mut u64,
 ) -> DlResult<()> {
-    flush_bg(ctx, idx, buf, spare, pending, off).await?;
-    finish_pending(ctx, idx, pending, spare).await
+    flush_bg(ctx, idx, buf, pending, off).await?;
+    if let Some(handle) = pending.take() {
+        *buf = join_write(handle).await?;
+        buf.clear();
+    }
+    Ok(())
 }
 
 async fn segment(ctx: &Ctx, idx: usize, wid: u32, buf: &mut Vec<u8>) -> DlResult<()> {
     let sh = &ctx.sh;
-    let (start, end) = {
+    let (start, end, interrupt) = {
         let g = sh.table.lock();
         let s = &g.as_ref().unwrap().segs[idx];
-        (s.pos, s.end)
+        (s.pos, s.end, s.interrupt.clone())
     };
     if start >= end {
         return Ok(());
@@ -884,6 +988,7 @@ async fn segment(ctx: &Ctx, idx: usize, wid: u32, buf: &mut Vec<u8>) -> DlResult
         req = req.header(reqwest::header::IF_RANGE, v.as_str());
     }
     let resp = tokio::select! {
+        _ = interrupt.cancelled() => return Ok(()),
         r = tokio::time::timeout(Duration::from_secs(25), req.send()) => match r {
             Ok(r) => r?,
             Err(_) => return Err(DlError::new(ErrorKind::Timeout, tr("等待响应超时"))),
@@ -912,63 +1017,61 @@ async fn segment(ctx: &Ctx, idx: usize, wid: u32, buf: &mut Vec<u8>) -> DlResult
 
     let mut stream = resp.bytes_stream();
     let mut off = start;
-    let mut idle = Duration::ZERO;
-    let mut spare = Vec::new();
-    let mut pending: Option<tokio::task::JoinHandle<DlResult<(Vec<u8>, u64)>>> = None;
-    let sleep = tokio::time::sleep(Duration::from_secs(1));
+    let mut pending: PendingWrite = None;
+    let sleep = tokio::time::sleep(STALL_TIMEOUT);
     tokio::pin!(sleep);
     buf.clear();
-    buf.reserve((req_end - start).min((FLUSH_AT + 256 * 1024) as u64) as usize);
+    let flush_at = ctx.flush_at();
+    buf.reserve((req_end - start).min(flush_at as u64) as usize);
     loop {
-        sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+        sleep.as_mut().reset(tokio::time::Instant::now() + STALL_TIMEOUT);
         let chunk = tokio::select! {
             biased;
             _ = sh.cancel.cancelled() => {
-                flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
+                flush_all(ctx, idx, buf, &mut pending, &mut off).await?;
                 return Err(DlError::cancelled());
+            }
+            _ = interrupt.cancelled() => {
+                flush_all(ctx, idx, buf, &mut pending, &mut off).await?;
+                return Ok(());
             }
             next = stream.next() => match next {
                 None => {
-                    flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
+                    flush_all(ctx, idx, buf, &mut pending, &mut off).await?;
                     let complete = sh.table.lock().as_ref().map(|t| t.segs[idx].finished()).unwrap_or(false);
                     return if complete || (req_end < end && off >= req_end) { Ok(()) } else { Err(DlError::new(ErrorKind::Network, tr("连接提前关闭"))) };
                 }
                 Some(Err(e)) => {
-                    flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
+                    flush_all(ctx, idx, buf, &mut pending, &mut off).await?;
                     return Err(DlError::from_reqwest(&e));
                 }
                 Some(Ok(b)) => b,
             },
             _ = &mut sleep => {
-                // No data this second: honour straggler eviction even on a dead socket.
-                idle += Duration::from_secs(1);
-                let abort = sh.table.lock().as_ref().map(|t| t.segs[idx].abort).unwrap_or(false);
-                if abort {
-                    flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
-                    return Ok(());
-                }
-                if idle >= STALL_TIMEOUT {
-                    flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
-                    return Err(DlError::new(ErrorKind::Timeout, tr("读取超时")));
-                }
-                continue;
+                flush_all(ctx, idx, buf, &mut pending, &mut off).await?;
+                return Err(DlError::new(ErrorKind::Timeout, tr("读取超时")));
             }
         };
-        idle = Duration::ZERO;
         ctx.inner.limiter.acquire(chunk.len()).await;
         let r = {
             let mut g = sh.table.lock();
             g.as_mut().unwrap().reserve(idx, chunk.len())
         };
         sh.received.fetch_add(r.take as u64, Ordering::Relaxed);
-        buf.extend_from_slice(&chunk[..r.take]);
-        if r.complete || r.abort {
-            flush_all(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
-            return Ok(());
+        // Keep writes aligned instead of overshooting by a network chunk.
+        let mut data = &chunk[..r.take];
+        while !data.is_empty() {
+            let n = (flush_at - buf.len()).min(data.len());
+            buf.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if buf.len() == flush_at {
+                flush_bg(ctx, idx, buf, &mut pending, &mut off).await?;
+                buf.reserve(req_end.saturating_sub(off).min(flush_at as u64) as usize);
+            }
         }
-        if buf.len() >= FLUSH_AT {
-            flush_bg(ctx, idx, buf, &mut spare, &mut pending, &mut off).await?;
-            buf.reserve(req_end.saturating_sub(off).min((FLUSH_AT + 256 * 1024) as u64) as usize);
+        if r.complete || r.abort {
+            flush_all(ctx, idx, buf, &mut pending, &mut off).await?;
+            return Ok(());
         }
     }
 }
@@ -1118,4 +1221,30 @@ async fn stream_flush(ctx: &Ctx, buf: &mut Vec<u8>, off: &mut u64) -> DlResult<(
 /// A plain HTML response without an attachment filename is a web page, not a download.
 pub fn is_web_page(info: &crate::probe::ProbeInfo) -> bool {
     info.filename.is_none() && info.content_type.as_deref().is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expansion_requires_a_real_gain_and_honors_throttling() {
+        let sh = Shared::new();
+        let mut ctl = Controller::new(64, 8);
+        sh.target.store(8, Ordering::Relaxed);
+        assert_eq!(ctl.step(&sh, 10e6, 0, 0.0), 16);
+        sh.target.store(16, Ordering::Relaxed);
+        assert_eq!(ctl.step(&sh, 10.2e6, 0, 0.0), 8);
+        assert_eq!(ctl.best_target, 8);
+        sh.target.store(8, Ordering::Relaxed);
+        assert_eq!(ctl.step(&sh, 10e6, 1, 0.0), 4);
+    }
+
+    #[test]
+    fn near_previous_throughput_avoids_blind_expansion() {
+        let sh = Shared::new();
+        let mut ctl = Controller::new(64, 16);
+        sh.target.store(16, Ordering::Relaxed);
+        assert_eq!(ctl.step(&sh, 90e6, 0, 92e6), 16);
+    }
 }
