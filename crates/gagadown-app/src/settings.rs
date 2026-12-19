@@ -1,6 +1,6 @@
 use super::*;
 use gpui::MouseButton;
-use ui::{button, col, heading, row};
+use ui::{MenuStyle, col, heading, ic, icon, row};
 
 #[derive(Default)]
 pub(super) struct Controls {
@@ -62,35 +62,84 @@ impl Desktop {
     }
 }
 
+// Separate the page, groups and controls with small luminance steps.
+pub(super) fn palette(mut p: Pal) -> Pal {
+    if !p.dark {
+        p.panel = 0xfafafa;
+        p.line = 0xf3f3f4;
+        p.input = 0xf1f1f2;
+        p.text = 0x202023;
+        p.weak = 0x73737a;
+    } else {
+        p.bg = 0x19191b;
+        p.panel = 0x212123;
+        p.line = 0x272729;
+        p.input = 0x2b2b2e;
+        p.text = 0xf1f1f3;
+        p.weak = 0xa1a1a8;
+    }
+    p
+}
+
+fn control_border(p: Pal) -> gpui::Rgba {
+    rgba(if !p.dark { 0x00000004 } else { 0xffffff04 })
+}
+
+fn control(p: Pal, d: Stateful<Div>) -> Stateful<Div> {
+    d.h(px(31.))
+        .rounded(px(9.))
+        .bg(rgb(p.input))
+        .border_1()
+        .border_color(control_border(p))
+        .text_color(rgb(if !p.dark { 0x38383d } else { 0xdddddf }))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+}
+
+fn button(
+    p: Pal,
+    cx: &Context<Desktop>,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    action: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
+) -> Stateful<Div> {
+    control(p, ui::button(cx, id, label, action).px(px(12.)))
+}
+
 fn group(p: Pal, title: &'static str, items: Vec<Div>) -> Div {
     let mut card = col()
-        .rounded(px(8.))
+        .rounded(px(11.))
+        .bg(rgb(p.panel))
         .border_1()
-        .border_color(rgb(p.line))
-        .bg(rgb(p.panel));
+        .border_color(rgb(if !p.dark { 0xf6f6f6 } else { 0x242426 }))
+        .flex_shrink_0();
     for (i, item) in items.into_iter().enumerate() {
-        card = card.child(item.when(i > 0, |d| d.border_t_1().border_color(rgb(p.line))));
+        if i > 0 {
+            card = card.child(div().mx(px(17.)).h(px(1.)).bg(rgb(p.line)).flex_shrink_0());
+        }
+        card = card.child(item);
     }
     col()
         .mt(px(28.))
-        .gap(px(8.))
+        .gap(px(13.))
         .flex_shrink_0()
-        .child(heading(tr(title)).text_size(px(14.5)).line_height(px(19.)))
+        .child(heading(tr(title)).text_size(px(18.)).line_height(px(24.)))
         .child(card)
 }
 
 fn setting(p: Pal, label: &'static str, desc: impl Into<SharedString>, height: f32, control: impl IntoElement) -> Div {
     let desc = desc.into();
-    let mut text = col().flex_1().line_height(px(19.)).child(tr(label));
+    let mut text = col().flex_1().gap(px(2.)).line_height(px(19.))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(tr(label)));
     if !desc.is_empty() {
-        text = text.child(p.sub(desc).text_size(px(11.5)).line_height(px(16.)));
+        text = text.child(p.sub(desc).text_size(px(12.5)).line_height(px(18.)));
     }
     row()
-        .px(px(16.))
+        .px(px(17.))
         .gap(px(16.))
         .min_h(px(height))
-        .py(px(7.))
-        .text_size(px(13.))
+        .py(px(12.))
+        .text_size(px(13.5))
         .flex_shrink_0()
         .child(text.when(height > 64., |d| d.self_start().mt(px(3.))))
         .child(row().flex_1().justify_end().child(control))
@@ -106,14 +155,14 @@ fn toggle(
     enabled: bool,
     change: fn(&mut Settings),
 ) -> Div {
-    let off = if p.bg == 0xffffff { 0xc8c8cc } else { 0x48484a };
-    let t = anim::ease_out_cubic(anim.animate_bool(anim::AnimKey::Toggle(label), on, 0.16));
-    let track = anim::blend_rgb(p.accent, off, t);
-    let knob_x = 3. + 14. * t;
+    let off = if !p.dark { 0xd9d9dd } else { 0x505054 };
+    let t = anim.animate_bool(anim::AnimKey::Toggle(label), on, 0.14);
+    let track = anim::blend_rgb(0x626bdf, off, t);
+    let knob_x = 2. + 15. * t;
     let switch = row()
         .id(label)
         .relative()
-        .w(px(34.))
+        .w(px(35.))
         .h(px(20.))
         .rounded_full()
         .bg(rgb(track))
@@ -121,8 +170,9 @@ fn toggle(
             div()
                 .absolute()
                 .left(px(knob_x))
-                .top(px(3.))
-                .size(px(14.))
+                .top(px(2.))
+                .size(px(16.))
+                .shadow_sm()
                 .rounded_full()
                 .bg(rgb(0xffffff)),
         );
@@ -154,85 +204,39 @@ impl Desktop {
     ) -> Div {
         let label = choices.iter().find(|(v, _)| *v == current).map_or("", |(_, s)| *s);
         let open = self.controls.menu == Some(id);
-        let t = self.anim.animate_bool(anim::AnimKey::Menu(id), open, 0.20);
-        let eased = anim::ease_out_cubic(t);
-        let rot = std::f32::consts::PI * eased;
-        let header = |expanded: bool| {
-            row()
-                .id((id, if expanded { N + 1 } else { N }))
-                .h(px(28.))
-                .flex_shrink_0()
-                .w_full()
-                .px_3()
-                .justify_between()
+        let style = MenuStyle::new(p);
+        let eased = self.anim.animate_bool(anim::AnimKey::Menu(id), open, anim::MENU_SECS);
+        let mut base = div().relative().child(
+            control(p, row().id(id))
+                .max_w(px(width))
+                .px(px(10.))
+                .gap(px(10.))
+                .hover(|d| d.bg(rgba(0x88888828)))
                 .cursor_pointer()
-                .text_size(px(12.5))
-                .child(div().flex_1().truncate().child(label))
-                .child(anim::caret_tri(rot, p.weak))
+                .text_size(px(13.))
+                .child(div().truncate().child(label))
+                .child(icon(ic::CARET_DOWN, 14.).text_color(rgb(p.weak)))
                 .on_click(cx.listener(move |a, _, w, cx| {
                     w.blur(cx);
                     a.controls.menu = if open { None } else { Some(id) };
                     cx.notify();
+                })),
+        );
+        if open {
+            let mut menu = style.panel(format!("settings-menu-{id}"), width, eased, None)
+                .on_scroll(cx.listener(|a, _, _, cx| {
+                    a.controls.menu = None;
+                    cx.notify();
                 }))
-        };
-        let mut base = div()
-            .relative()
-            .w(px(width))
-            .h(px(30.))
-            .child(
-                col()
-                    .size_full()
-                    .bg(rgb(p.input))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .child(header(false)),
-            );
-        if open || t > 0.001 {
-            let full_h = 39. + (N as f32) * 30.;
-            let shown_h = 30. + (full_h - 30.) * eased;
-            let mut menu = col()
-                .id(format!("settings-menu-{id}"))
-                .w(px(width))
-                .h(px(shown_h))
-                .pb_1()
-                .overflow_hidden()
-                .bg(rgb(p.input))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(p.line))
-                .shadow_md()
-                .occlude()
-                .when(open, |d| {
-                    d.on_scroll(cx.listener(|a, _, _, cx| {
+                .on_mouse_down_out(cx.listener(move |a, _, _, cx| {
+                    if a.controls.menu == Some(id) {
                         a.controls.menu = None;
                         cx.notify();
-                    }))
-                    .on_mouse_down_out(cx.listener(move |a, _, _, cx| {
-                        if a.controls.menu == Some(id) {
-                            a.controls.menu = None;
-                            cx.notify();
-                        }
-                    }))
-                })
-                .child(header(true))
-                .child(div().h(px(1.)).mx_2().mb_1().flex_shrink_0().bg(rgb(p.line)));
+                    }
+                }));
             for (index, (value, text)) in choices.into_iter().enumerate() {
                 menu = menu.child(
-                    row()
-                        .id((id, index))
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .mx_1()
-                        .h(px(30.))
-                        .rounded_md()
-                        .px_2()
-                        .text_size(px(12.5))
-                        .hover(|d| d.bg(rgb(p.track)))
-                        .when(current == value, |d| {
-                            d.bg(rgb(p.panel))
-                                .text_color(rgb(if p.bg == 0xffffff { p.accent } else { 0x73baff }))
-                        })
+                    style.item((id, index), false, None)
                         .child(div().flex_1().truncate().child(text))
                         .when(current == value, |d| d.child("✓"))
                         .on_click(cx.listener(move |a, _, _, cx| {
@@ -246,9 +250,10 @@ impl Desktop {
             base = base.child(
                 div()
                     .absolute()
-                    .top_0()
-                    .left_0()
-                    .child(gpui::deferred(gpui::anchored().snap_to_window().child(menu)).priority(2)),
+                    .top(px(34.))
+                    .right_0()
+                    .child(gpui::deferred(gpui::anchored().anchor(gpui::Anchor::TopRight)
+                        .snap_to_window_with_margin(px(8.)).child(menu)).priority(2)),
             );
         }
         base
@@ -355,7 +360,7 @@ impl Desktop {
                 .rounded_md()
                 .bg(rgb(p.input))
                 .border_1()
-                .border_color(rgb(if invalid { p.red } else { p.accent }))
+                .border_color(rgb(if invalid { p.red } else { 0x848ae3 }))
                 .child(field)
                 .id(label)
                 .on_mouse_down_out(cx.listener(move |a, _, _, cx| {
@@ -374,19 +379,17 @@ impl Desktop {
                     a.finish_number(key != "escape", cx);
                     w.blur(cx);
                 }));
-            return setting(p, label, tr(desc), height, row().child(edit).child(p.sub(suffix)));
+            return setting(p, label, tr(desc), height, row().child(edit).when(!suffix.is_empty(), |d| d.child(p.sub(suffix))));
         }
-        let control = row()
-            .id(label)
-            .h(px(28.))
-            .min_w(px(46.))
-            .px(px(10.))
-            .justify_center()
-            .rounded_md()
-            .bg(rgb(p.input))
-            .hover(|d| d.bg(rgb(p.track)))
+        let control = control(p, row().id(label))
+            .min_w(px(56.))
+            .px(px(9.))
+            .gap(px(8.))
+            .justify_between()
+            .hover(|d| d.bg(rgba(0x8888882c)))
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .child(format!("{value}{suffix}"))
+            .child(icon(ic::ARROWS_HORIZONTAL, 13.).text_color(rgb(p.weak)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |a, e: &gpui::MouseDownEvent, w, cx| {
@@ -509,16 +512,17 @@ impl Desktop {
                         .flex_1()
                         .truncate()
                         .text_right()
+                        .text_size(px(12.5))
                         .when(dir.is_none(), |d| d.text_color(rgb(p.weak)))
                         .child(path),
                 )
                 .when(cache && dir.is_some(), |d| {
-                    d.child(button(cx, "reset-dir", tr("默认"), |a, _, cx| {
+                    d.child(button(p, cx, "reset-dir", tr("默认"), |a, _, cx| {
                         a.draft.cache_dir = None;
                         a.save_settings(cx);
                     }))
                 })
-                .child(button(cx, label, tr("更改"), move |a, _, _| a.pick_folder(cache)));
+                .child(button(p, cx, label, tr("更改"), move |a, _, _| a.pick_folder(cache)));
             downloads.push(setting(p, label, "", 52., controls));
         }
         downloads.extend([
@@ -605,6 +609,7 @@ impl Desktop {
                 },
                 56.,
                 button(
+                    p,
                     cx,
                     "detect",
                     if self.engine.is_detecting() {
@@ -647,12 +652,12 @@ impl Desktop {
                     cx.notify();
                 }
             }))
-            .max_w(px(680.))
+            .max_w(px(696.))
             .mx_auto()
-            .pt(px(36.))
+            .pt(px(32.))
             .pb(px(48.))
             .flex_shrink_0()
-            .child(heading(tr("设置")).text_size(px(22.)).line_height(px(28.)))
+            .child(heading(tr("设置")).text_size(px(24.)).line_height(px(28.)))
             .child(group(p, "常规", general))
             .child(group(p, "下载", downloads))
             .child(group(p, "网络", network))
@@ -695,7 +700,7 @@ impl Desktop {
                     .child(heading("GaGaDown").text_size(px(20.)))
                     .child(p.sub(format!("v{}", env!("CARGO_PKG_VERSION"))))
                     .child(div().flex_1())
-                    .child(button(cx, "check", self.update_label(), |a, _, _| a.start_update()))
+                    .child(button(p, cx, "check", self.update_label(), |a, _, _| a.start_update()))
                     .child(link(p, cx, "quit", tr("退出"), |_, cx| cx.quit())),
             )
             .child(div().mt_1().opacity(0.78).child("To see a World in a Grain of Sand"))
@@ -718,12 +723,14 @@ impl Desktop {
 fn field_box(p: Pal, field: Entity<TextInput>, width: f32, height: f32) -> Div {
     row()
         .w(px(width))
+        .max_w_full()
         .h(px(height))
         .px_2()
-        .rounded_md()
+        .rounded(px(8.))
         .bg(rgb(p.input))
         .border_1()
-        .border_color(rgb(p.line))
+        .border_color(control_border(p))
+        .text_color(rgb(p.text))
         .child(field)
 }
 
@@ -737,7 +744,7 @@ fn link(
     div()
         .id(id)
         .cursor_pointer()
-        .text_color(rgb(if p.bg == 0xffffff { p.accent } else { 0x73baff }))
+        .text_color(rgb(if !p.dark { p.accent } else { 0x73baff }))
         .text_size(px(12.5))
         .hover(|d| d.underline())
         .on_click(cx.listener(move |a, _, _, cx| action(a, cx)))

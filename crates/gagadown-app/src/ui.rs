@@ -1,7 +1,14 @@
 use super::*;
 
+mod menu;
+pub(super) use menu::MenuStyle;
+mod task_menu;
+mod remove_dialog;
+pub(super) use task_menu::TaskMenu;
+
 #[derive(Clone, Copy)]
 pub(super) struct Pal {
+    pub dark: bool,
     pub chrome: u32,
     pub input: u32,
     pub track: u32,
@@ -19,11 +26,14 @@ pub(super) struct Pal {
 
 impl Pal {
     pub(super) fn new(window: &Window, accent: u32) -> Self {
-        if matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        ) {
+        Self::for_appearance(window.appearance(), accent)
+    }
+
+    fn for_appearance(appearance: WindowAppearance, accent: u32) -> Self {
+        let dark = matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        if dark {
             Self {
+                dark,
                 chrome: 0x181818,
                 input: 0x2b2b2b,
                 track: 0x3a3a3c,
@@ -40,6 +50,7 @@ impl Pal {
             }
         } else {
             Self {
+                dark,
                 chrome: 0xf8f8f8,
                 input: 0xf0f0f0,
                 track: 0xe2e2e2,
@@ -153,7 +164,7 @@ fn progress_bar_ext(
         .spring(
             anim::AnimKey::TaskFrac(v.id),
             if done { 1.0 } else { frac(v) },
-            20.0,
+            26.0,
             0.0,
         )
         .clamp(0.0, 1.0);
@@ -176,12 +187,12 @@ fn progress_bar_ext(
             let a = (s.start as f32 / size_bytes as f32).clamp(0.0, 1.0);
             let target_b = (s.done as f32 / size_bytes as f32).clamp(a, 1.0);
             let b = anim
-                .spring(anim::AnimKey::TaskSeg(v.id, s.start), target_b, 20.0, a)
+                .spring(anim::AnimKey::TaskSeg(v.id, s.start), target_b, 26.0, a)
                 .clamp(a, 1.0);
             segs.push((a, b, s.active));
         }
     }
-    if running || done_since.is_some_and(|t| t < 1.2) || pending_alpha > 0.005 {
+    if (running && size_bytes == 0) || done_since.is_some_and(|t| t < 0.46) || pending_alpha > 0.005 {
         anim.request_frame();
     }
     let single_seg = v.segments.len() <= 1;
@@ -205,14 +216,14 @@ fn progress_bar_ext(
                     let c = anim::blend_rgb(
                         green,
                         accent,
-                        anim::ease_in_out_cubic((t - 0.15) / 0.55),
+                        anim::ease_out_cubic(t / 0.2),
                     );
                     w.paint_quad(gpui::fill(fill_rect, rgb(c)).corner_radii(px(cr)));
-                    let g = (t - 0.2) / 0.75;
+                    let g = t / 0.46;
                     if (0.0..1.0).contains(&g) {
                         let cx = f32::from(bounds.left()) - 40.0
                             + anim::ease_in_out_cubic(g) * (bw + 80.0);
-                        anim::paint_glow_band(w, fill_rect, cx, 40.0, 0.6 * (1.0 - g));
+                        anim::paint_glow_band(w, fill_rect, cx, 40.0, 0.32 * (1.0 - g));
                     }
                 }
             } else if done {
@@ -221,46 +232,30 @@ fn progress_bar_ext(
                 if running {
                     anim::paint_indeterminate(w, bounds, time, col, 1.0);
                 }
+            } else if single_seg {
+                let fw = bw * f;
+                if fw > 0.5 {
+                    let rect = Bounds::new(bounds.origin, size(px(fw), bounds.size.height));
+                    w.paint_quad(gpui::fill(rect, rgb(col)).corner_radii(px(cr)));
+                }
             } else {
-                let mut filled: Vec<Bounds<gpui::Pixels>> = Vec::new();
-                if single_seg {
-                    let fw = bw * f;
-                    if fw > 0.5 {
-                        let rect = Bounds::new(bounds.origin, size(px(fw), bounds.size.height));
-                        w.paint_quad(gpui::fill(rect, rgb(col)).corner_radii(px(cr)));
-                        filled.push(rect);
+                let left = f32::from(bounds.left());
+                w.with_content_mask(Some(gpui::ContentMask { bounds }), |w| {
+                    for &(a, b, active) in &segs {
+                        let x0 = left + a * bw;
+                        let x1 = (left + b * bw).max(x0 + 1.0);
+                        let rect = Bounds::new(
+                            gpui::point(px(x0), bounds.top()),
+                            size(px(x1 - x0), bounds.size.height),
+                        );
+                        let color = if active {
+                            anim::with_alpha(col, 1.0)
+                        } else {
+                            anim::with_alpha(col, 0.8)
+                        };
+                        w.paint_quad(gpui::fill(rect, color));
                     }
-                } else {
-                    let left = f32::from(bounds.left());
-                    w.with_content_mask(Some(gpui::ContentMask { bounds }), |w| {
-                        for &(a, b, active) in &segs {
-                            let x0 = left + a * bw;
-                            let x1 = (left + b * bw).max(x0 + 1.0);
-                            let rect = Bounds::new(
-                                gpui::point(px(x0), bounds.top()),
-                                size(px(x1 - x0), bounds.size.height),
-                            );
-                            let color = if active {
-                                anim::with_alpha(col, 1.0)
-                            } else {
-                                anim::with_alpha(col, 0.8)
-                            };
-                            w.paint_quad(gpui::fill(rect, color));
-                            filled.push(rect);
-                        }
-                    });
-                }
-                if running {
-                    let ph = ((time % 2.4) / 1.5) as f32;
-                    if ph < 1.0 {
-                        let half = (bw * 0.12).clamp(24.0, 60.0);
-                        let cx = f32::from(bounds.left()) - half
-                            + anim::ease_in_out_cubic(ph) * (bw * f + 2.0 * half);
-                        for fr in &filled {
-                            anim::paint_glow_band(w, *fr, cx, half, 0.3);
-                        }
-                    }
-                }
+                });
             }
             if pending_alpha > 0.005 {
                 anim::paint_indeterminate(w, bounds, time, accent, pending_alpha);
@@ -295,7 +290,10 @@ fn indeterminate_bar(p: Pal, anim: &anim::Animator, height: f32) -> Div {
 }
 
 #[allow(dead_code)]
-mod ic {
+pub(super) mod ic {
+    pub const ARROW_SQUARE_OUT: &str = "\u{E5DE}";
+    pub const COPY: &str = "\u{E1CA}";
+    pub const ARROWS_HORIZONTAL: &str = "\u{EB06}";
     pub const APP_WINDOW: &str = "\u{E5DA}";
     pub const ARROW_CLOCKWISE: &str = "\u{E036}";
     pub const ARROW_DOWN: &str = "\u{E03E}";
@@ -310,6 +308,7 @@ mod ic {
     pub const FILE_PDF: &str = "\u{E702}";
     pub const FILE_TEXT: &str = "\u{E23A}";
     pub const FILE_VIDEO: &str = "\u{EA22}";
+    pub const FILE_X: &str = "\u{E23C}";
     pub const FILE_ZIP: &str = "\u{E958}";
     pub const FOLDER_OPEN: &str = "\u{E256}";
     pub const GEAR_SIX: &str = "\u{E272}";
@@ -325,6 +324,17 @@ mod ic {
     pub const TRASH: &str = "\u{E4A6}";
     pub const X: &str = "\u{E4F6}";
 }
+const TASK_HEIGHT: f32 = 46.;
+
+fn visible_rows(count: usize, top: f32, height: f32) -> std::ops::Range<usize> {
+    const BUFFER: f32 = 3.;
+    let first = ((top / TASK_HEIGHT).floor() - BUFFER) as usize;
+    let end = (((top + height) / TASK_HEIGHT).ceil() + BUFFER) as usize;
+    // Leave the final viewport populated while GPUI clamps offsets after a filter change.
+    let last_page = count.saturating_sub((height / TASK_HEIGHT).ceil() as usize + 1);
+    first.min(last_page)..end.min(count)
+}
+
 fn file_glyph(name: &str, p: &Pal) -> (&'static str, u32) {
     let ext = name
         .rsplit_once('.')
@@ -357,7 +367,7 @@ fn file_glyph(name: &str, p: &Pal) -> (&'static str, u32) {
     }
 }
 
-fn icon(glyph: &'static str, sz: f32) -> Div {
+pub(super) fn icon(glyph: &'static str, sz: f32) -> Div {
     div()
         .font_family("Phosphor")
         .font_weight(FontWeight::NORMAL)
@@ -365,6 +375,20 @@ fn icon(glyph: &'static str, sz: f32) -> Div {
         .line_height(px(sz))
         .child(glyph)
 }
+impl Desktop {
+    fn file_icon(&self, id: Uuid, name: &str, p: Pal, sz: f32) -> Div {
+        let slot = row().size(px(sz)).flex_shrink_0().justify_center();
+        #[cfg(windows)]
+        if let Some(image) = self.file_icons.get(id) {
+            return slot.child(gpui::img(image).size_full());
+        }
+        #[cfg(not(windows))]
+        let _ = id;
+        let (glyph, color) = file_glyph(name, &p);
+        slot.child(icon(glyph, sz).text_color(rgb(color)))
+    }
+}
+
 fn browser_logo(browser: &Browser, sz: f32) -> impl IntoElement {
     static CHROME: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
     static EDGE: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
@@ -429,6 +453,7 @@ pub(super) struct RemoveMenu {
     position: gpui::Point<gpui::Pixels>,
     focus: gpui::FocusHandle,
     confirming: bool,
+    opened: Option<Instant>,
 }
 
 fn remove_button(
@@ -455,18 +480,16 @@ fn remove_button(
                 position: e.position() + gpui::point(px(10.), px(13.)),
                 focus,
                 confirming: false,
+                opened: menu::menu_motion(cx).then(Instant::now),
             });
             cx.notify();
         }))
 }
 
 impl Desktop {
-    fn removal_menu(&self, menu: &RemoveMenu, p: Pal, cx: &Cx) -> impl IntoElement + use<> {
-        let open_t = anim::ease_out_cubic(self.anim.animate_bool(
-            anim::AnimKey::Menu("remove-menu"),
-            true,
-            0.14,
-        ));
+    fn removal_menu(&self, menu: &RemoveMenu, p: Pal, window: &Window, cx: &Cx) -> impl IntoElement + use<> {
+        let style = MenuStyle::new(p);
+        let t = MenuStyle::progress(menu.opened, window);
         let labels = match &menu.target {
             RemoveTarget::Group(_) => [
                 "清除全部，保留文件",
@@ -475,21 +498,9 @@ impl Desktop {
             ],
             RemoveTarget::Trash => ["只清空记录，保留文件", "文件移到系统回收站", "彻底删除文件"],
         };
-        let width = if tr(labels[0]).is_ascii() { 280. } else { 198. };
-        let mut list = col()
-            .id("remove-menu")
+        let width = if tr(labels[0]).is_ascii() { 298. } else { 212. };
+        let mut list = style.panel("remove-menu", width, t, Some(menu.position))
             .track_focus(&menu.focus)
-            .w(px(width))
-            .p_1()
-            .gap_px()
-            .rounded(px(8.))
-            .shadow_md()
-            .occlude()
-            .opacity(open_t)
-            .mt(px((1.0 - open_t) * -4.0))
-            .bg(rgb(p.panel))
-            .border_1()
-            .border_color(rgb(p.line))
             .on_mouse_down_out(cx.listener(|a, _, _, cx| {
                 a.remove_menu = None;
                 cx.notify();
@@ -524,21 +535,18 @@ impl Desktop {
                 ])
                 .enumerate()
             {
-                if label.is_empty() {
-                    continue;
+                let danger = mode == RemoveMode::DeleteFiles;
+                if danger {
+                    list = list.child(style.divider());
                 }
+                let glyph = match mode {
+                    RemoveMode::KeepFiles => ic::FOLDER_OPEN,
+                    RemoveMode::TrashFiles => ic::TRASH,
+                    RemoveMode::DeleteFiles => ic::FILE_X,
+                };
                 list = list.child(
-                    row()
-                        .id(("remove-mode", i))
-                        .cursor_pointer()
-                        .rounded_md()
-                        .px(px(10.))
-                        .h(px(30.))
-                        .text_size(px(12.5))
-                        .hover(|s| s.bg(rgb(p.track)))
-                        .when(mode == RemoveMode::DeleteFiles, |s| {
-                            s.text_color(rgb(p.red))
-                        })
+                    style.item(("remove-mode", i), danger, None)
+                        .child(icon(glyph, 16.).text_color(rgb(if danger { style.danger } else { style.glyph })))
                         .child(tr(label))
                         .on_click(cx.listener(move |a, _, _, cx| {
                             cx.stop_propagation();
@@ -558,7 +566,7 @@ impl Desktop {
             gpui::anchored()
                 .anchor(gpui::Anchor::TopRight)
                 .position(menu.position)
-                .snap_to_window()
+                .snap_to_window_with_margin(px(8.))
                 .child(list),
         )
         .priority(3)
@@ -594,7 +602,10 @@ impl Desktop {
     }
 
     pub(super) fn render(&mut self, popup: Option<Uuid>, window: &mut Window, cx: &mut Cx) -> Div {
-        let p = Pal::new(window, self.accent);
+        let mut p = Pal::new(window, self.accent);
+        if popup.is_none() && self.page == Page::Settings {
+            p = settings::palette(p);
+        }
         tracing::trace!(target:"gagadown_ui",popup=popup.is_some(),tasks=self.views.len(),"render");
         let mut font = gpui::font("Inter");
         #[cfg(windows)]
@@ -644,8 +655,11 @@ impl Desktop {
             None
         };
         let modal = modal_alpha.is_some();
+        if modal || self.page != Page::Downloads {
+            self.task_menu = None;
+        }
         let page = match self.page {
-            Page::Downloads => self.downloads(p, cx),
+            Page::Downloads => self.downloads(p, window, cx),
             Page::Settings => self.settings(p, cx),
             Page::Cache => self.cache_page(p, cx),
             Page::Extension => self.extension(p, cx),
@@ -718,10 +732,6 @@ impl Desktop {
             .min_h_0()
             .child(self.sidebar(p, window, cx, modal))
             .child(main);
-        if self.remove_menu.is_none() {
-            self.anim
-                .animate_bool(anim::AnimKey::Menu("remove-menu"), false, 0.01);
-        }
         let detail_active = if self.page == Page::Downloads {
             self.selected
         } else {
@@ -785,11 +795,14 @@ impl Desktop {
             .child(title)
             .child(content)
             .child(self.footer(p))
+            .when_some(self.task_menu.as_ref(), |d, menu| {
+                d.child(self.task_menu(menu, p, window, cx))
+            })
             .when_some(self.remove_menu.as_ref(), |d, menu| {
-                d.child(self.removal_menu(menu, p, cx))
+                d.child(self.removal_menu(menu, p, window, cx))
             })
             .on_scroll(cx.listener(|a, _, _, cx| {
-                if a.remove_menu.take().is_some() {
+                if a.remove_menu.take().is_some() || a.task_menu.take().is_some() {
                     cx.notify();
                 }
             }))
@@ -812,16 +825,30 @@ impl Desktop {
         self.toasts
             .retain(|(_, at, _, _)| at.elapsed().as_secs_f32() < 4.0);
         if !self.toasts.is_empty() {
+            // Wake once for the exit instead of repainting throughout the toast lifetime.
+            for &(seq, at, _, _) in &self.toasts {
+                if seq <= self.toast_scheduled {
+                    continue;
+                }
+                self.toast_scheduled = seq;
+                let delay = Duration::from_millis(3860).saturating_sub(at.elapsed());
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }).detach();
+            }
             root = root.child(self.toasts_overlay(p));
         }
         if let Some(alpha) = modal_alpha {
             let dismissable = !self.dev_warning;
+            let removal = self.removing.is_some() && self.report.is_none() && !self.dev_warning;
+            let dim = if removal { 0.43 } else { 0.40 };
             let modal_w = if self.dev_warning {
                 460.
             } else if self.report.is_some() {
                 560.
             } else {
-                380.
+                408.
             };
             root = root.child(
                 div()
@@ -831,7 +858,7 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(anim::with_alpha(0x000000, 0.40 * alpha))
+                    .bg(anim::with_alpha(0x000000, dim * alpha))
                     .occlude()
                     .when(dismissable, |d| {
                         d.on_click(cx.listener(|a, _, _, cx| {
@@ -845,7 +872,13 @@ impl Desktop {
                             .w(px(modal_w))
                             .max_w(relative(0.9))
                             .opacity(alpha)
-                            .mt(px((1.0 - alpha) * 8.0))
+                            .relative().top(px((1.0 - alpha) * 4.0))
+                            .when(removal, |d| {
+                                d.track_focus(&self.remove_focus)
+                                    .on_key_down(cx.listener(|a, e: &gpui::KeyDownEvent, _, cx| {
+                                        a.remove_key(e, cx);
+                                    }))
+                            })
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .child(self.dialog(p, cx)),
                     ),
@@ -957,13 +990,13 @@ impl Desktop {
                     update::Stage::Found(..) => (0.0f32, false),
                     update::Stage::Downloading(pct) => (
                         self.anim
-                            .spring(anim::AnimKey::UpdateFill, *pct as f32 / 100.0, 12.0, 0.0)
+                            .spring(anim::AnimKey::UpdateFill, *pct as f32 / 100.0, 20.0, 0.0)
                             .clamp(0.0, 1.0),
                         false,
                     ),
                     update::Stage::Installing => {
                         self.anim.request_frame();
-                        (1.0, true)
+                        (1.0, !self.anim.reduced())
                     }
                     update::Stage::Installed => (1.0, false),
                     _ => (0.0, false),
@@ -1039,14 +1072,14 @@ impl Desktop {
                                                         .corner_radii(px(cr)),
                                                 );
                                                 if installing {
-                                                    let ph = ((time % 1.8) / 1.2) as f32;
+                                                    let ph = ((time % 1.6) / 1.35) as f32;
                                                     if ph < 1.0 {
                                                         let half = (bw * 0.25).clamp(18.0, 44.0);
                                                         let cx_pos = f32::from(bounds.left()) - half
                                                             + anim::ease_in_out_cubic(ph)
                                                                 * (bw + 2.0 * half);
                                                         anim::paint_glow_band(
-                                                            w, bounds, cx_pos, half, 0.35,
+                                                            w, bounds, cx_pos, half, 0.22,
                                                         );
                                                     }
                                                 }
@@ -1183,7 +1216,7 @@ impl Desktop {
             let target = (done as f32 / total as f32).min(1.);
             let f = self
                 .anim
-                .spring(anim::AnimKey::FooterFrac, target, 16.0, target)
+                .spring(anim::AnimKey::FooterFrac, target, 24.0, target)
                 .clamp(0.0, 1.0);
             bar = bar
                 .child(div().flex_1())
@@ -1320,7 +1353,7 @@ impl Desktop {
         let peak = v.history.iter().copied().fold(0f32, f32::max);
         let net = self
             .anim
-            .spring(anim::AnimKey::TaskSpeed(v.id), v.speed as f32, 16.0, 0.0)
+            .spring(anim::AnimKey::TaskSpeed(v.id), v.speed as f32, 20.0, 0.0)
             .max(0.0) as f64;
         let mut stats = row().gap_0().mt(px(12.));
         for (name, value) in [
@@ -1337,7 +1370,6 @@ impl Desktop {
             );
         }
         let paused = v.status == Status::Paused;
-        let (g, c) = file_glyph(&v.filename, &p);
         let id = v.id;
         let eta = v
             .eta_secs
@@ -1356,7 +1388,7 @@ impl Desktop {
             .h_full()
             .child(
                 row()
-                    .child(icon(g, 16.).text_color(rgb(c)))
+                    .child(self.file_icon(v.id, &v.filename, p, 16.))
                     .child(heading(v.filename.clone()).truncate().text_size(px(15.))),
             )
             .child(stats)
@@ -1568,7 +1600,7 @@ impl Desktop {
                     .child(chart),
             )
     }
-    fn downloads(&self, p: Pal, cx: &Cx) -> Div {
+    fn downloads(&self, p: Pal, window: &Window, cx: &Cx) -> Div {
         let input = self.input.read(cx).content.trim().to_lowercase();
         let mut page = col().flex_shrink_0();
         if self.views.is_empty() && self.handoff_fails.is_empty() {
@@ -1578,10 +1610,8 @@ impl Desktop {
                 .find(|(v, _)| *v == self.draft.language)
                 .map_or("", |(_, l)| *l);
             let open = self.language_menu;
-            let t = self
-                .anim
-                .animate_bool(anim::AnimKey::Menu("welcome-lang"), open, 0.20);
-            let eased = anim::ease_out_cubic(t);
+            let style = MenuStyle::new(p);
+            let eased = self.anim.animate_bool(anim::AnimKey::Menu("welcome-lang"), open, anim::MENU_SECS);
             let rot = std::f32::consts::PI * eased;
             let header = |expanded: bool| {
                 row()
@@ -1615,50 +1645,17 @@ impl Desktop {
                         .border_color(rgb(p.line))
                         .child(header(false)),
                 );
-            if open || t > 0.001 {
-                let full_h = 39. + (options.len() as f32) * 30.;
-                let shown_h = 30. + (full_h - 30.) * eased;
-                let mut menu = col()
-                    .id("welcome-lang-menu")
-                    .w(px(140.))
-                    .h(px(shown_h))
-                    .pb_1()
-                    .overflow_hidden()
-                    .bg(rgb(p.input))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .shadow_md()
-                    .occlude()
-                    .when(open, |d| {
-                        d.on_mouse_down_out(cx.listener(|a, _, _, cx| {
-                            if a.language_menu {
-                                a.language_menu = false;
-                                cx.notify();
-                            }
-                        }))
-                    })
+            if open {
+                let mut menu = style.panel("welcome-lang-menu", 140., eased, None)
+                    .on_mouse_down_out(cx.listener(|a, _, _, cx| {
+                        a.language_menu = false;
+                        cx.notify();
+                    }))
                     .child(header(true))
-                    .child(div().h(px(1.)).mx_2().mb_1().flex_shrink_0().bg(rgb(p.line)));
+                    .child(style.divider());
                 for (i, (value, label)) in options.into_iter().enumerate() {
                     menu = menu.child(
-                        row()
-                            .id(("welcome-lang-opt", i))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .mx_1()
-                            .h(px(30.))
-                            .rounded_md()
-                            .px_2()
-                            .text_size(px(12.5))
-                            .hover(|d| d.bg(rgb(p.track)))
-                            .when(self.draft.language == value, |d| {
-                                d.bg(rgb(p.panel)).text_color(rgb(if p.bg == 0xffffff {
-                                    p.accent
-                                } else {
-                                    0x73baff
-                                }))
-                            })
+                        style.item(("welcome-lang-opt", i), false, None)
                             .child(div().flex_1().truncate().child(label))
                             .when(self.draft.language == value, |d| d.child("✓"))
                             .on_click(cx.listener(move |app, _, _, cx| {
@@ -1711,6 +1708,11 @@ impl Desktop {
                 || v.host.to_lowercase().contains(&input)
         };
 
+        // Keep off-screen rows out of layout and hit testing during menu animations.
+        // The two spacers preserve the scroll extent, including animated group heights.
+        let scroll_top = -f32::from(self.downloads_scroll.offset().y);
+        let viewport = f32::from(window.viewport_size().height);
+        let mut y = 0.;
         for (group, label) in ["下载中", "失败", "已完成"].into_iter().enumerate() {
             let mut rows: Vec<_> = self
                 .views
@@ -1735,9 +1737,8 @@ impl Desktop {
             let group_open = !self.collapsed[group];
             let group_t = self
                 .anim
-                .animate_bool(anim::AnimKey::GroupOpen(group), group_open, 0.20);
-            let group_eased = anim::ease_out_cubic(group_t);
-            let caret_rot = -std::f32::consts::FRAC_PI_2 * (1.0 - group_eased);
+                .animate_bool(anim::AnimKey::GroupOpen(group), group_open, 0.17);
+            let caret_rot = -std::f32::consts::FRAC_PI_2 * (1.0 - group_t);
             let mut header = row().h(px(46.)).px(px(14.)).gap_1().child(
                 row()
                     .id(("group", group))
@@ -1786,13 +1787,14 @@ impl Desktop {
                 }
             }
             page = page.child(header);
+            y += 46.;
             if !group_open && group_t <= 0.001 {
                 continue;
             }
             let full_h = if rows.is_empty() {
                 32.0
             } else {
-                rows.len() as f32 * 46.0
+                rows.len() as f32 * TASK_HEIGHT
             };
             let mut body = col().w_full().flex_shrink_0();
             if rows.is_empty() {
@@ -1803,21 +1805,23 @@ impl Desktop {
                         .child(p.sub(tr("暂无"))),
                 );
             }
-            for v in rows {
+            let visible = visible_rows(rows.len(), scroll_top - y, viewport);
+            // Limit the reveal to one screen even for very long histories.
+            let group_height = if group_t >= 0.999 { full_h } else { full_h.min(viewport) * group_t };
+            y += group_height;
+            let spacer = |n: usize| div().h(px(TASK_HEIGHT * n as f32)).flex_shrink_0();
+            if visible.start > 0 {
+                body = body.child(spacer(visible.start));
+            }
+            let (selected, hover) = if p.dark {
+                (0x313131, 0x292929)
+            } else {
+                (0xebebeb, 0xf4f4f4)
+            };
+            for &v in &rows[visible.clone()] {
                 let id = v.id;
                 let mut actions = row().gap_1().justify_end();
-                let mut buttons = match v.status {
-                    Status::Running | Status::Queued => vec![("暂停", Act::Pause)],
-                    Status::Paused => vec![("继续", Act::Resume)],
-                    Status::Failed => vec![("重试", Act::Resume)],
-                    Status::Completed if v.file_missing => vec![("重新下载", Act::Redownload)],
-                    Status::Completed => vec![("打开", Act::Open), ("打开所在文件夹", Act::Reveal)],
-                };
-                if v.error.is_some() {
-                    buttons.push(("错误详情", Act::ErrorInfo));
-                }
-
-                for (label, action) in buttons {
+                for (label, action) in task_menu::quick_actions(v) {
                     actions = actions.child(
                         tool(
                             cx,
@@ -1841,10 +1845,8 @@ impl Desktop {
                     );
                 }
                 actions = actions.child(
-                    tool(cx, format!("remove-{id}"), ic::TRASH, move |a, _, _| {
-                        a.removing = Some(id);
-                        a.remove_mode = RemoveMode::TrashFiles;
-                        a.anim.modal_open();
+                    tool(cx, format!("remove-{id}"), ic::TRASH, move |a, w, cx| {
+                        a.confirm_remove(id, w, cx);
                     })
                     .tooltip(hint("删除")),
                 );
@@ -1865,9 +1867,15 @@ impl Desktop {
                             .text_color(rgb(color))
                             .truncate(),
                     );
-                let (g, c) = file_glyph(&v.filename, &p);
                 let mut line = row()
                     .id(format!("task-{id}"))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |app, e: &gpui::MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            app.open_task_menu(id, e.position, w, cx);
+                        }),
+                    )
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _, _, cx| {
                         if app.selected == Some(id) {
@@ -1877,16 +1885,17 @@ impl Desktop {
                         }
                         cx.notify();
                     }))
-                    .when(self.selected == Some(id), |d| {
-                        d.bg(rgba((p.accent << 8) | 0x30))
+                    .when(self.task_menu.as_ref().map(|m| m.id).or(self.selected) == Some(id), |d| {
+                        d.bg(rgb(selected))
                     })
                     .group("task")
                     .relative()
-                    .h(px(46.))
+                    .h(px(TASK_HEIGHT))
+                    .flex_shrink_0()
                     .px(px(14.))
-                    .hover(|d| d.bg(rgb(p.tint)))
+                    .when(self.task_menu.is_none(), |d| d.hover(move |d| d.bg(rgb(hover))))
                     .gap(px(12.))
-                    .child(icon(g, 24.).text_color(rgb(c)))
+                    .child(self.file_icon(v.id, &v.filename, p, 24.))
                     .child(info);
                 let done_since = self.anim.since_on(
                     anim::AnimKey::TaskDone(v.id),
@@ -1895,14 +1904,14 @@ impl Desktop {
                 let active_bar = matches!(v.status, Status::Paused | Status::Queued | Status::Running)
                     && (v.size.is_some() || v.status == Status::Running);
                 let finishing = v.status == Status::Completed
-                    && done_since.is_some_and(|t| t < 1.65);
+                    && done_since.is_some_and(|t| t < 1.0);
                 if active_bar || finishing {
                     let (bar, f) = progress_bar(v, p, &self.anim, 4.);
                     if finishing {
                         let t = done_since.unwrap_or(0.0);
                         self.anim.request_frame();
-                        let label_a = anim::ease_out_cubic(t / 0.4);
-                        let fade_out = 1.0 - anim::ease_out_cubic((t - 1.3) / 0.35);
+                        let label_a = anim::enter(t / 0.16);
+                        let fade_out = 1.0 - anim::ease_out_cubic((t - 0.84) / 0.16);
                         line = line.child(
                             col()
                                 .w(px(160.))
@@ -1940,16 +1949,21 @@ impl Desktop {
                             .absolute()
                             .right_3()
                             .opacity(0.)
-                            .group_hover("task", |d| d.opacity(1.)),
+                            .when(self.task_menu.is_none(), |d| {
+                                d.group_hover("task", |d| d.opacity(1.))
+                            }),
                     ),
                 );
+            }
+            if visible.end < rows.len() {
+                body = body.child(spacer(rows.len() - visible.end));
             }
             if group_t < 0.999 {
                 page = page.child(
                     div()
                         .w_full()
-                        .h(px((full_h * group_eased).max(0.0)))
-                        .opacity(group_eased)
+                        .h(px(group_height))
+                        .opacity(group_t)
                         .overflow_hidden()
                         .flex_shrink_0()
                         .child(body),
@@ -2045,18 +2059,12 @@ impl Desktop {
         let mut actions = row().flex_shrink_0();
         if let Some(v) = self.views.iter().find(|v| Some(v.id) == pop.task) {
             let id = v.id;
-            let (g, c) = file_glyph(&v.filename, &p);
             let ok = v.status == Status::Completed && !v.file_missing;
             let done_since = self.anim.since_on(anim::AnimKey::TaskDone(v.id), ok);
             let pending_fade = self.anim.popup_pending_crossfade(key);
             let (bar, f) = progress_bar_ext(v, p, &self.anim, 4., pending_fade);
             let badge_scale = match done_since {
-                Some(t) => {
-                    if t < 0.8 {
-                        self.anim.request_frame();
-                    }
-                    anim::ease_out_back((t - 0.3) / 0.45)
-                }
+                Some(t) => anim::enter(t / 0.2),
                 None if ok => 1.0,
                 None => 0.0,
             };
@@ -2069,7 +2077,7 @@ impl Desktop {
                 .justify_center()
                 .size(px(34.))
                 .flex_shrink_0()
-                .child(icon(g, 26.).text_color(rgb(c)))
+                .child(self.file_icon(v.id, &v.filename, p, 26.))
                 .when(badge_scale > 0.01, |d| {
                     d.child(
                         gpui::canvas(
@@ -2117,12 +2125,7 @@ impl Desktop {
                     )
                 });
             let status_row = if ok {
-                let a = done_since.map_or(1.0, |t| {
-                    if t < 0.8 {
-                        self.anim.request_frame();
-                    }
-                    anim::ease_out_cubic((t - 0.35) / 0.4)
-                });
+                let a = done_since.map_or(1.0, |t| anim::enter(t / 0.18));
                 let mut extra = Vec::new();
                 if let Some(fin) = v.finished_at {
                     extra.push(trf("用时 {}", &[&dur(fin.saturating_sub(v.created_at).max(1))]));
@@ -2132,7 +2135,7 @@ impl Desktop {
                 }
                 row()
                     .relative()
-                    .top(px((1.0 - a) * 6.0))
+                    .top(px((1.0 - a) * 3.0))
                     .opacity(a)
                     .gap_3()
                     .child(
@@ -2145,7 +2148,7 @@ impl Desktop {
             } else {
                 let sp = speed(
                     self.anim
-                        .spring(anim::AnimKey::TaskSpeed(v.id), v.speed as f32, 16.0, 0.0)
+                        .spring(anim::AnimKey::TaskSpeed(v.id), v.speed as f32, 20.0, 0.0)
                         .max(0.0) as f64,
                 );
                 let meta = match v.status {
@@ -2285,7 +2288,7 @@ impl Desktop {
 
     fn toasts_overlay(&self, p: Pal) -> Div {
         const LIFE: f32 = 4.0;
-        let fill = if p.bg == 0xffffff { 0xffffff } else { 0x2c2c2e };
+        let fill = if !p.dark { 0xffffff } else { 0x2c2c2e };
         let mut stack = col()
             .absolute()
             .right(px(14.))
@@ -2298,12 +2301,18 @@ impl Desktop {
             if age >= LIFE {
                 continue;
             }
-            let a = anim::ease_out_cubic((age / 0.22).min(1.0))
-                .min(anim::ease_in_out_cubic(((LIFE - age) / 0.22).clamp(0.0, 1.0)));
-            if age < 0.25 || age > 3.2 {
+            let a = if self.anim.reduced() {
+                1.0
+            } else if age < 0.16 {
                 self.anim.request_frame();
-            }
-            let slide = (1.0 - a) * 8.0;
+                anim::enter(age / 0.16)
+            } else if age >= LIFE - 0.14 {
+                self.anim.request_frame();
+                anim::ease_out_cubic((LIFE - age) / 0.14)
+            } else {
+                1.0
+            };
+            let slide = (1.0 - a) * 4.0;
             let icon_col = if bad { p.red } else { p.accent };
             let badge = gpui::canvas(
                 |_, _, _| (),
@@ -2384,7 +2393,7 @@ impl Desktop {
     }
 
     fn dialog(&self, p: Pal, cx: &Cx) -> Div {
-        let modal_fill = if p.bg == 0xffffff { 0xffffff } else { 0x252526 };
+        let modal_fill = if !p.dark { 0xffffff } else { 0x252526 };
         let frame = || {
             col()
                 .p(px(20.))
@@ -2524,92 +2533,7 @@ impl Desktop {
                 );
         }
         if let Some(id) = self.removing {
-            let mock_item = self.mock_preview.as_ref().is_some_and(|m| m.id == id);
-            let name = self
-                .views
-                .iter()
-                .find(|v| v.id == id)
-                .map(|v| v.filename.clone())
-                .unwrap_or_default();
-            let mut card = frame()
-                .child(heading(tr("删除任务")).text_size(px(15.)))
-                .child(p.sub(name).mt(px(2.)).text_size(px(12.)).truncate());
-            if mock_item {
-                card = card.child(
-                    p.sub(tr("开发预览任务没有真实文件，只会移除这条模拟记录。"))
-                        .mt_3()
-                        .text_size(px(12.)),
-                );
-            }
-            let mock_only = [(RemoveMode::KeepFiles, "移除模拟任务")];
-            let all_modes = [
-                (RemoveMode::KeepFiles, "只删除任务，保留文件"),
-                (RemoveMode::TrashFiles, "文件移到回收站"),
-                (RemoveMode::DeleteFiles, "彻底删除文件"),
-            ];
-            let options: &[(RemoveMode, &'static str)] =
-                if mock_item { &mock_only } else { &all_modes };
-            let mut list = col().mt_3().gap(px(2.));
-            for (i, &(mode, label)) in options.iter().enumerate() {
-                let on = mock_item || self.remove_mode == mode;
-                list = list.child(
-                    row()
-                        .id(("rm-mode", i))
-                        .h(px(34.))
-                        .px_3()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .justify_between()
-                        .text_size(px(13.))
-                        .when(on, |d| d.bg(anim::with_alpha(p.accent, 0.12)))
-                        .when(!on, |d| d.hover(|s| s.bg(anim::with_alpha(p.text, 0.06))))
-                        .child(tr(label))
-                        .when(on, |d| d.child(div().text_color(rgb(p.accent)).child("✓")))
-                        .on_click(cx.listener(move |a, _, _, cx| {
-                            if !a.anim.modal_closing() {
-                                a.remove_mode = mode;
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-            let danger = !mock_item && self.remove_mode == RemoveMode::DeleteFiles;
-            let ok_label = if mock_item { tr("移除预览") } else { tr("删除") };
-            return card.child(list).child(
-                row()
-                    .mt_4()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        button(cx, "rm-cancel", tr("取消"), |a, _, _| {
-                            if !a.anim.modal_closing() {
-                                a.anim.modal_close();
-                            }
-                        })
-                        .h(px(30.))
-                        .min_w(px(76.)),
-                    )
-                    .child(
-                        primary(button(cx, "rm-ok", ok_label, move |a, _, cx| {
-                            if a.anim.modal_closing() {
-                                return;
-                            }
-                            if a.page == Page::Downloads
-                                && a.views.len() == 1
-                                && a.handoff_fails.is_empty()
-                            {
-                                a.anim.mark_welcome_transition();
-                            }
-                            let mode = a.remove_mode;
-                            a.remove(id, mode);
-                            a.anim.modal_close();
-                            a.refresh(cx);
-                        }))
-                        .h(px(30.))
-                        .min_w(px(76.))
-                        .bg(rgb(if danger { p.red } else { p.accent })),
-                    ),
-            );
+            return self.remove_dialog(id, p, cx);
         }
         div()
     }
@@ -2643,10 +2567,7 @@ impl Desktop {
                 row()
                     .h(px(48.))
                     .hover(|d| d.bg(rgb(p.tint)))
-                    .child({
-                        let (g, c) = file_glyph(&d.rec.filename, &p);
-                        icon(g, 20.).text_color(rgb(c))
-                    })
+                    .child(self.file_icon(d.rec.id, &d.rec.filename, p, 20.))
                     .child(
                         row()
                             .flex_1()
@@ -2802,7 +2723,7 @@ impl Desktop {
         for (i, b) in self.browsers.iter().enumerate() {
             let t = self
                 .anim
-                .animate_bool(anim::AnimKey::ExtTab(i), i == self.browser_tab, 0.18);
+                .animate_bool(anim::AnimKey::ExtTab(i), i == self.browser_tab, 0.14);
             let fg = anim::blend_rgb(p.text, p.weak, t);
             tabs = tabs.child(
                 row()
@@ -2828,7 +2749,7 @@ impl Desktop {
                                 .child(
                                     div()
                                         .h(px(2.))
-                                        .w(relative(anim::ease_out_cubic(t)))
+                                        .w(relative(t))
                                         .opacity(t)
                                         .bg(rgb(p.text)),
                                 ),

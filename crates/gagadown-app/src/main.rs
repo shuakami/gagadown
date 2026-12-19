@@ -28,6 +28,8 @@ use platform::win;
 use std::collections::{HashMap, HashSet};
 mod anim;
 mod diagnostics;
+#[cfg(windows)]
+mod file_icons;
 mod input;
 mod platform;
 mod settings;
@@ -559,10 +561,15 @@ struct Desktop {
     dev_warning: bool,
     report: Option<ErrorReport>,
     removing: Option<Uuid>,
+    remove_focus: gpui::FocusHandle,
     remove_mode: RemoveMode,
     remove_menu: Option<ui::RemoveMenu>,
+    task_menu: Option<ui::TaskMenu>,
+    #[cfg(windows)]
+    file_icons: file_icons::FileIcons,
     toasts: Vec<(u64, Instant, String, bool)>,
     toast_seq: u64,
+    toast_scheduled: u64,
     browsers: Vec<Browser>,
     ext_guide: Option<ExtGuide>,
     update: update::State,
@@ -632,10 +639,15 @@ impl Desktop {
             dev_warning: dev_mode(),
             report: None,
             removing: None,
+            remove_focus: cx.focus_handle(),
             remove_mode: RemoveMode::TrashFiles,
             remove_menu: None,
+            task_menu: None,
+            #[cfg(windows)]
+            file_icons: Default::default(),
             toasts: Vec::new(),
             toast_seq: 0,
+            toast_scheduled: 0,
             browsers: browsers(),
             ext_guide: None,
             cache: None,
@@ -663,6 +675,7 @@ impl Desktop {
             self.refresh_pending = true;
             return;
         }
+        self.anim.sync_preferences(cx);
         // Building views checks completed paths, which can be on a slow disk
         // or a network share. Keep at most one read in flight.
         self.loading_views = true;
@@ -703,10 +716,20 @@ impl Desktop {
                 self.speed_history.remove(&v.id);
             }
         }
+        #[cfg(windows)]
+        let icons_changed = self.page == Page::Trash
+            || self.views.len() != views.len()
+            || self.views.iter().zip(&views).any(|(a, b)| {
+                a.id != b.id || a.filename != b.filename || a.path != b.path
+                    || a.status != b.status || a.file_missing != b.file_missing
+            });
         self.views = views;
         let live_ids: HashSet<Uuid> = self.views.iter().map(|v| v.id).collect();
         self.speed_history.retain(|id, _| live_ids.contains(id));
         self.anim.prune_tasks(&live_ids);
+        if self.task_menu.as_ref().is_some_and(|m| !m.is_current(&self.views)) {
+            self.task_menu = None;
+        }
         self.anim
             .check_welcome_transition(!self.views.is_empty() || !self.handoff_fails.is_empty());
         // A popup may have been bound after this snapshot started.
@@ -716,6 +739,10 @@ impl Desktop {
         if self.page == Page::Trash {
             self.deleted = self.engine.deleted();
             self.deleted.sort_by_key(|d| std::cmp::Reverse(d.deleted_at));
+        }
+        #[cfg(windows)]
+        if icons_changed {
+            self.sync_file_icons(cx);
         }
         self.toasts
             .retain(|(_, at, _, _)| at.elapsed().as_secs_f32() < 4.0);

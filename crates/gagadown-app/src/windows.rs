@@ -57,6 +57,7 @@ impl Desktop {
             self.bounds = Some(window.window_bounds());
             self.main = None;
             self.remove_menu = None;
+            self.task_menu = None;
             self.finish_number(true, cx);
             if self.dirty.is_some() {
                 self.save_settings(cx);
@@ -130,6 +131,12 @@ impl Desktop {
                     }
                 } else {
                     app.main = Some(handle);
+                    cx.observe_window_activation(window, |app, w, cx| {
+                        if !w.is_window_active() && app.task_menu.take().is_some() {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
                     app.opening = false;
                     if app.page == Page::Downloads {
                         window.focus(&app.input.focus_handle(cx), cx);

@@ -1,20 +1,25 @@
 use crate::Page;
-use gpui::{Bounds, ContentMask, PathBuilder, Pixels, Point, Rgba, Styled as _, Window, fill, point, px, rgba, size};
+use gpui::{
+    Bounds, ContentMask, PathBuilder, Pixels, Point, Rgba, Styled as _, Window, fill, point, px,
+    rgba, size,
+};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use uuid::Uuid;
 
-const PAGE_TRANSITION_SECS: f32 = 0.26;
-const PAGE_TRANSITION_OFFSET: f32 = 14.0;
-const PAGE_ENTER_START: f32 = 0.12;
+pub(crate) const MENU_SECS: f32 = 0.15;
+const PAGE_TRANSITION_SECS: f32 = 0.18;
+const PAGE_TRANSITION_OFFSET: f32 = 5.0;
 const NAV_INDICATOR_HEIGHT: f32 = 48.0;
-const NAV_INDICATOR_SECS: f32 = 0.28;
-const MODAL_FADE_SECS: f32 = 0.18;
+const MODAL_ENTER: f32 = 0.16;
+const MODAL_EXIT: f32 = 0.11;
 
-/// Material's standard emphasized ease-in-out curve: cubic-bezier(0.4, 0, 0.2, 1).
 fn cubic_bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
+    if t == 0.0 || t == 1.0 {
+        return t;
+    }
     let component = |u: f32, p1: f32, p2: f32| {
         3.0 * (1.0 - u).powi(2) * u * p1 + 3.0 * (1.0 - u) * u.powi(2) * p2 + u.powi(3)
     };
@@ -30,8 +35,8 @@ fn cubic_bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     component((lo + hi) * 0.5, y1, y2)
 }
 
-fn page_ease(t: f32) -> f32 {
-    cubic_bezier(t, 0.4, 0.0, 0.2, 1.0)
+pub(crate) fn enter(t: f32) -> f32 {
+    cubic_bezier(t, 0.23, 1.0, 0.32, 1.0)
 }
 
 pub(crate) fn ease_out_cubic(t: f32) -> f32 {
@@ -45,12 +50,6 @@ pub(crate) fn ease_in_out_cubic(t: f32) -> f32 {
     } else {
         1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
     }
-}
-
-pub(crate) fn ease_out_back(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0) - 1.0;
-    let c1 = 1.70158;
-    1.0 + (c1 + 1.0) * t * t * t + c1 * t * t
 }
 
 /// Linearly blend two 0xRRGGBB colors: `t = 1.0` gives `a`, `t = 0.0` gives `b`.
@@ -79,6 +78,7 @@ pub(crate) enum AnimKey {
     GraphScale(Uuid),
     Toggle(&'static str),
     Menu(&'static str),
+    RemoveChoice(usize),
     GroupOpen(usize),
     DetailOpen,
     ExtTab(usize),
@@ -94,10 +94,43 @@ struct SpringState {
 }
 
 #[derive(Clone, Copy)]
-struct BoolState {
-    target: bool,
-    value: f32,
-    at: Instant,
+struct Transition {
+    from: f32,
+    target: f32,
+    started: Instant,
+    duration: f32,
+}
+
+impl Transition {
+    fn settled(value: f32, now: Instant) -> Self {
+        Self {
+            from: value,
+            target: value,
+            started: now,
+            duration: 0.0,
+        }
+    }
+
+    fn sample(&self, now: Instant) -> f32 {
+        if self.duration == 0.0 {
+            return self.target;
+        }
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
+        if elapsed >= self.duration {
+            return self.target;
+        }
+        self.from + (self.target - self.from) * enter(elapsed / self.duration)
+    }
+
+    // Retarget from the current visual value, including mid-flight reversals.
+    fn retarget(&mut self, target: f32, duration: f32, now: Instant) {
+        if self.target != target {
+            self.from = self.sample(now);
+            self.target = target;
+            self.started = now;
+            self.duration = duration * (target - self.from).abs().min(1.0).sqrt();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -106,128 +139,38 @@ struct PageTransition {
     direction: f32,
 }
 
+#[derive(Default)]
 struct NavIndicator {
     page: Option<Page>,
-    from_y: f32,
-    to_y: f32,
-    from_height: f32,
-    started: Instant,
+    y: Option<Transition>,
 }
 
 impl NavIndicator {
-    fn new(now: Instant) -> Self {
-        Self {
-            page: None,
-            from_y: 0.0,
-            to_y: 0.0,
-            from_height: NAV_INDICATOR_HEIGHT,
-            started: now,
-        }
-    }
-
-    fn position(&mut self, page: Page, target_y: f32, now: Instant) -> (f32, f32, bool) {
+    fn position(&mut self, page: Page, target: f32, now: Instant) -> f32 {
+        let y = self
+            .y
+            .get_or_insert_with(|| Transition::settled(target, now));
         if self.page != Some(page) {
-            if self.page.is_some() {
-                let (current_y, current_height, _) = self.sample(now);
-                self.from_y = current_y;
-                self.from_height = current_height;
-                self.to_y = target_y;
-                self.started = now;
-            } else {
-                self.from_y = target_y;
-                self.to_y = target_y;
-                self.from_height = NAV_INDICATOR_HEIGHT;
-            }
+            y.retarget(target, PAGE_TRANSITION_SECS, now);
             self.page = Some(page);
-        } else if (self.to_y - target_y).abs() > 1.0 {
-            // A window resize moves fixed sidebar items without implying navigation.
-            self.from_y = target_y;
-            self.to_y = target_y;
-            self.from_height = NAV_INDICATOR_HEIGHT;
+        } else if target != y.target {
+            // A resize should move the indicator with its button immediately.
+            *y = Transition::settled(target, now);
         }
-        self.sample(now)
-    }
-
-    fn sample(&mut self, now: Instant) -> (f32, f32, bool) {
-        let t = (now.saturating_duration_since(self.started).as_secs_f32() / NAV_INDICATOR_SECS)
-            .clamp(0.0, 1.0);
-        let direction = if self.to_y >= self.from_y { 1.0 } else { -1.0 };
-        let start_top = self.from_y - self.from_height * 0.5;
-        let start_bottom = self.from_y + self.from_height * 0.5;
-        let target_top = self.to_y - NAV_INDICATOR_HEIGHT * 0.5;
-        let target_bottom = self.to_y + NAV_INDICATOR_HEIGHT * 0.5;
-        // Both edges travel toward the target at the same time. The leading edge
-        // runs ahead (0.0-0.7) while the trailing edge follows offset (0.3-1.0),
-        // so the bar stretches slightly mid-flight without pausing at one end.
-        let lead = page_ease((t / 0.7).clamp(0.0, 1.0));
-        let trail = page_ease(((t - 0.3) / 0.7).clamp(0.0, 1.0));
-        let (top, bottom) = if direction > 0.0 {
-            (
-                start_top + (target_top - start_top) * trail,
-                start_bottom + (target_bottom - start_bottom) * lead,
-            )
-        } else {
-            (
-                start_top + (target_top - start_top) * lead,
-                start_bottom + (target_bottom - start_bottom) * trail,
-            )
-        };
-        let y = (top + bottom) * 0.5;
-        let height = (bottom - top).max(2.0);
-        let moving = t < 1.0;
-        if !moving {
-            self.from_y = self.to_y;
-            self.from_height = NAV_INDICATOR_HEIGHT;
-        }
-        (y, height, moving)
-    }
-}
-
-#[derive(Default)]
-struct Fade {
-    started: Option<Instant>,
-    closing: bool,
-}
-
-impl Fade {
-    fn open(&mut self, now: Instant) {
-        if self.started.is_none() || self.closing {
-            self.started = Some(now);
-            self.closing = false;
-        }
-    }
-
-    fn close(&mut self, now: Instant) {
-        if self.started.is_some() && !self.closing {
-            self.closing = true;
-            self.started = Some(now);
-        }
-    }
-
-    /// Returns `(alpha, active_frame)`. Returns `None` once the close fade finishes.
-    fn step(&mut self, now: Instant) -> Option<(f32, bool)> {
-        let start = *self.started.get_or_insert(now);
-        let k = (now.saturating_duration_since(start).as_secs_f32() / MODAL_FADE_SECS).clamp(0.0, 1.0);
-        if !self.closing {
-            return Some((ease_out_cubic(k), k < 1.0));
-        }
-        if k >= 1.0 {
-            *self = Fade::default();
-            return None;
-        }
-        Some((1.0 - ease_out_cubic(k), true))
+        y.sample(now)
     }
 }
 
 struct AnimInner {
     epoch: Instant,
     springs: HashMap<AnimKey, SpringState>,
-    bools: HashMap<AnimKey, BoolState>,
+    bools: HashMap<AnimKey, Transition>,
     since: HashMap<AnimKey, (bool, Option<Instant>)>,
     page: Option<PageTransition>,
     welcome_pending: bool,
     nav: NavIndicator,
-    modal_fade: Fade,
+    modal_fade: Option<Transition>,
+    reduced: bool,
     graph_sample: Option<(Uuid, usize, u32, Instant)>,
     last_detail: Option<Uuid>,
     popup_pending: HashSet<Uuid>,
@@ -247,8 +190,9 @@ impl Animator {
             since: HashMap::new(),
             page: None,
             welcome_pending: false,
-            nav: NavIndicator::new(now),
-            modal_fade: Fade::default(),
+            nav: NavIndicator::default(),
+            modal_fade: None,
+            reduced: false,
             graph_sample: None,
             last_detail: None,
             popup_pending: HashSet::new(),
@@ -257,9 +201,50 @@ impl Animator {
         }))
     }
 
-    /// Seconds elapsed since app start (monotonic animation clock).
+    // Refresh with the app model, avoiding OS calls in the render loop.
+    pub(crate) fn sync_preferences(&self, cx: &gpui::App) {
+        let reduced = cx.reduce_motion();
+        #[cfg(windows)]
+        let reduced = reduced || {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+            };
+            let mut enabled = 0i32;
+            // The SPI query writes one Win32 BOOL.
+            let ok = unsafe {
+                SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
+            };
+            ok != 0 && enabled == 0
+        };
+        self.set_reduced_motion(reduced);
+    }
+
+    fn set_reduced_motion(&self, reduced: bool) {
+        let mut inner = self.0.lock();
+        if reduced && !inner.reduced {
+            inner.page = None;
+            inner.nav = NavIndicator::default();
+            inner.graph_sample = None;
+            inner.springs.clear();
+            inner.bools.clear();
+            inner.since.clear();
+            inner.needs_frame = false;
+        }
+        inner.reduced = reduced;
+    }
+
+    pub(crate) fn reduced(&self) -> bool {
+        self.0.lock().reduced
+    }
+
+    /// Freeze the indeterminate bar at its midpoint under reduced motion.
     pub(crate) fn time(&self) -> f64 {
-        self.0.lock().epoch.elapsed().as_secs_f64()
+        let inner = self.0.lock();
+        if inner.reduced {
+            0.7
+        } else {
+            inner.epoch.elapsed().as_secs_f64()
+        }
     }
 
     pub(crate) fn request_frame(&self) {
@@ -270,7 +255,7 @@ impl Animator {
         let mut inner = self.0.lock();
         let active = inner.needs_frame;
         inner.needs_frame = false;
-        active
+        active && !inner.reduced
     }
 
     /// Critically damped spring toward `target` (stiffness `w` 1/s), frame-rate independent.
@@ -278,6 +263,9 @@ impl Animator {
     pub(crate) fn spring(&self, key: AnimKey, target: f32, w: f32, init: f32) -> f32 {
         let now = Instant::now();
         let mut inner = self.0.lock();
+        if inner.reduced {
+            return target;
+        }
         let s = inner.springs.entry(key).or_insert(SpringState {
             x: init,
             v: 0.0,
@@ -312,48 +300,30 @@ impl Animator {
         val
     }
 
-    /// Smooth linear `[0.0, 1.0]` progress toward `on` over `duration_secs` (equivalent to egui `animate_bool_with_time`).
-    pub(crate) fn animate_bool(&self, key: AnimKey, on: bool, duration_secs: f32) -> f32 {
+    pub(crate) fn animate_bool(&self, key: AnimKey, on: bool, duration: f32) -> f32 {
         let now = Instant::now();
         let mut inner = self.0.lock();
-        let target_val = if on { 1.0 } else { 0.0 };
-        let s = inner.bools.entry(key).or_insert(BoolState {
-            target: on,
-            value: target_val,
-            at: now,
-        });
-        // Anchor `at = now` whenever the target flips after an idle gap so the
-        // transition plays from frame 0 instead of jumping straight to the end.
-        let dt = if s.target != on {
-            s.target = on;
-            s.at = now;
-            0.0
-        } else {
-            let d = now.saturating_duration_since(s.at).as_secs_f32();
-            s.at = now;
-            d.min(0.05)
-        };
-        let step = if duration_secs > 0.0 { dt / duration_secs } else { 1.0 };
-        if on {
-            s.value = (s.value + step).min(1.0);
-        } else {
-            s.value = (s.value - step).max(0.0);
+        let target = if on { 1.0 } else { 0.0 };
+        if inner.reduced {
+            return target;
         }
-        let active = (s.value - target_val).abs() > 1e-4;
-        if !active {
-            s.value = target_val;
-        }
-        let val = s.value;
-        if active {
-            inner.needs_frame = true;
-        }
-        val
+        let state = inner
+            .bools
+            .entry(key)
+            .or_insert_with(|| Transition::settled(target, now));
+        state.retarget(target, duration, now);
+        let value = state.sample(now);
+        inner.needs_frame |= value != target;
+        value
     }
 
     /// Seconds since `on` transitioned from `false` to `true`; `None` while false or if already true when first observed.
     pub(crate) fn since_on(&self, key: AnimKey, on: bool) -> Option<f32> {
         let now = Instant::now();
         let mut inner = self.0.lock();
+        if inner.reduced {
+            return None;
+        }
         let s = inner.since.entry(key).or_insert((on, None));
         if on && !s.0 {
             s.1 = Some(now);
@@ -365,10 +335,14 @@ impl Animator {
     }
 
     pub(crate) fn start_page_transition(&self, from: Page, to: Page) {
-        if from == to {
+        if from == to || self.reduced() {
             return;
         }
-        let direction = if page_order(to) >= page_order(from) { 1.0 } else { -1.0 };
+        let direction = if page_order(to) >= page_order(from) {
+            1.0
+        } else {
+            -1.0
+        };
         let mut inner = self.0.lock();
         inner.page = Some(PageTransition {
             started: Instant::now(),
@@ -385,7 +359,7 @@ impl Animator {
         let mut inner = self.0.lock();
         if inner.welcome_pending {
             inner.welcome_pending = false;
-            if has_tasks {
+            if has_tasks && !inner.reduced {
                 inner.page = Some(PageTransition {
                     started: Instant::now(),
                     direction: 1.0,
@@ -404,65 +378,92 @@ impl Animator {
         };
         let raw = (now.saturating_duration_since(tr.started).as_secs_f32() / PAGE_TRANSITION_SECS)
             .clamp(0.0, 1.0);
-        let progress = page_ease(raw);
-        let enter = page_ease(((progress - PAGE_ENTER_START) / (1.0 - PAGE_ENTER_START)).clamp(0.0, 1.0));
+        let enter = enter(raw);
         if raw >= 1.0 {
             inner.page = None;
             return (0.0, 1.0);
         }
         inner.needs_frame = true;
-        ((1.0 - enter) * PAGE_TRANSITION_OFFSET * tr.direction, enter)
+        (
+            (1.0 - enter) * PAGE_TRANSITION_OFFSET * tr.direction,
+            0.55 + 0.45 * enter,
+        )
     }
 
-    /// Returns `(top_px, height_px)` for the stretching/gliding sidebar indicator.
-    pub(crate) fn nav_indicator(&self, page: Page, target_center_y: f32) -> (f32, f32) {
-        let now = Instant::now();
+    pub(crate) fn nav_indicator(&self, page: Page, target: f32) -> (f32, f32) {
         let mut inner = self.0.lock();
-        let (center_y, height, moving) = inner.nav.position(page, target_center_y, now);
-        if moving {
-            inner.needs_frame = true;
-        }
-        (center_y - height * 0.5, height)
+        let center = if inner.reduced {
+            target
+        } else {
+            inner.nav.position(page, target, Instant::now())
+        };
+        inner.needs_frame |= center != target;
+        (center - NAV_INDICATOR_HEIGHT * 0.5, NAV_INDICATOR_HEIGHT)
     }
 
     pub(crate) fn modal_open(&self) {
         let mut inner = self.0.lock();
-        inner.modal_fade.open(Instant::now());
-        inner.needs_frame = true;
+        inner
+            .bools
+            .retain(|k, _| !matches!(k, AnimKey::RemoveChoice(_)));
+        let now = Instant::now();
+        let fade = inner
+            .modal_fade
+            .get_or_insert_with(|| Transition::settled(0.0, now));
+        fade.retarget(1.0, MODAL_ENTER, now);
     }
 
     pub(crate) fn modal_close(&self) {
-        let mut inner = self.0.lock();
-        inner.modal_fade.close(Instant::now());
-        inner.needs_frame = true;
-    }
-
-    pub(crate) fn modal_closing(&self) -> bool {
-        self.0.lock().modal_fade.closing
-    }
-
-    pub(crate) fn modal_reset(&self) {
-        self.0.lock().modal_fade = Fade::default();
-    }
-
-    /// Steps the active modal fade. Returns `Some(alpha)` while visible, `None` when close fade finished.
-    pub(crate) fn modal_step(&self) -> Option<f32> {
-        let mut inner = self.0.lock();
-        let res = inner.modal_fade.step(Instant::now());
-        if let Some((alpha, active)) = res {
-            if active {
-                inner.needs_frame = true;
-            }
-            Some(alpha)
-        } else {
-            None
+        if let Some(fade) = &mut self.0.lock().modal_fade {
+            fade.retarget(0.0, MODAL_EXIT, Instant::now());
         }
     }
 
-    /// Computes `(slide, grow)` for the hero speed graph when a new sample arrives.
-    pub(crate) fn graph_slide(&self, id: Uuid, len: usize, last_bits: u32, running: bool) -> (f32, f32) {
+    pub(crate) fn modal_closing(&self) -> bool {
+        self.0
+            .lock()
+            .modal_fade
+            .is_some_and(|fade| fade.target == 0.0)
+    }
+
+    pub(crate) fn modal_reset(&self) {
+        self.0.lock().modal_fade = None;
+    }
+
+    pub(crate) fn modal_step(&self) -> Option<f32> {
         let now = Instant::now();
         let mut inner = self.0.lock();
+        let fade = *inner.modal_fade.get_or_insert_with(|| {
+            let mut fade = Transition::settled(0.0, now);
+            fade.retarget(1.0, MODAL_ENTER, now);
+            fade
+        });
+        let alpha = if inner.reduced {
+            fade.target
+        } else {
+            fade.sample(now)
+        };
+        if alpha == 0.0 && fade.target == 0.0 {
+            inner.modal_fade = None;
+            return None;
+        }
+        inner.needs_frame |= alpha != fade.target;
+        Some(alpha)
+    }
+
+    /// Computes `(slide, grow)` for the hero speed graph when a new sample arrives.
+    pub(crate) fn graph_slide(
+        &self,
+        id: Uuid,
+        len: usize,
+        last_bits: u32,
+        running: bool,
+    ) -> (f32, f32) {
+        let now = Instant::now();
+        let mut inner = self.0.lock();
+        if inner.reduced {
+            return (0.0, 1.0);
+        }
         let sig = (id, len, last_bits);
         if let Some((prev_id, prev_len, prev_last, at)) = inner.graph_sample
             && prev_id == id
@@ -475,7 +476,7 @@ impl Animator {
                 at
             };
             inner.graph_sample = Some((sig.0, sig.1, sig.2, start));
-            let t = (now.saturating_duration_since(start).as_secs_f32() / 0.7).clamp(0.0, 1.0);
+            let t = (now.saturating_duration_since(start).as_secs_f32() / 0.32).clamp(0.0, 1.0);
             if t < 1.0 {
                 inner.needs_frame = true;
                 let grow = ease_out_cubic(t);
@@ -500,13 +501,13 @@ impl Animator {
         }
         let start = *inner.popup_bound_at.entry(key).or_insert(now);
         let t = now.saturating_duration_since(start).as_secs_f32();
-        if t >= 0.45 {
+        if inner.reduced || t >= 0.16 {
             inner.popup_pending.remove(&key);
             inner.popup_bound_at.remove(&key);
             return 0.0;
         }
         inner.needs_frame = true;
-        1.0 - ease_out_cubic(t / 0.45)
+        1.0 - ease_out_cubic(t / 0.16)
     }
 
     pub(crate) fn detail_panel(&self, selected: Option<Uuid>) -> Option<(Uuid, f32)> {
@@ -516,14 +517,13 @@ impl Animator {
                 inner.last_detail = Some(id);
             }
         }
-        let t = self.animate_bool(AnimKey::DetailOpen, selected.is_some(), 0.20);
-        let eased = ease_out_cubic(t);
+        let t = self.animate_bool(AnimKey::DetailOpen, selected.is_some(), 0.18);
         let mut inner = self.0.lock();
         if selected.is_none() && t <= 0.001 {
             inner.last_detail = None;
             return None;
         }
-        inner.last_detail.map(|id| (id, eased))
+        inner.last_detail.map(|id| (id, t))
     }
 
     pub(crate) fn drop_popup(&self, key: Uuid) {
@@ -559,8 +559,20 @@ fn page_order(page: Page) -> usize {
 }
 
 /// Paint a soft white vertical glow band centered at `cx` (in window coordinates) clipped to `clip`.
-pub(crate) fn paint_glow_band(w: &mut Window, clip: Bounds<Pixels>, cx: f32, half: f32, alpha: f32) {
-    if alpha <= 0.005 || half <= 0.0 || f32::from(clip.size.width) <= 0.0 || f32::from(clip.size.height) <= 0.0 {
+pub(crate) fn paint_glow_band(
+    w: &mut Window,
+    clip: Bounds<Pixels>,
+    cx: f32,
+    half: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.005
+        || half <= 0.0
+        || f32::from(clip.size.width) <= 0.0
+        || f32::from(clip.size.height) <= 0.0
+        || cx + half <= f32::from(clip.left())
+        || cx - half >= f32::from(clip.right())
+    {
         return;
     }
     const STEPS: usize = 9;
@@ -583,7 +595,13 @@ pub(crate) fn paint_glow_band(w: &mut Window, clip: Bounds<Pixels>, cx: f32, hal
 }
 
 /// Paint an indeterminate gliding highlight bar inside `bounds`.
-pub(crate) fn paint_indeterminate(w: &mut Window, bounds: Bounds<Pixels>, time: f64, color: u32, alpha: f32) {
+pub(crate) fn paint_indeterminate(
+    w: &mut Window,
+    bounds: Bounds<Pixels>,
+    time: f64,
+    color: u32,
+    alpha: f32,
+) {
     let bw = f32::from(bounds.size.width);
     let bh = f32::from(bounds.size.height);
     if bw <= 0.0 || bh <= 0.0 || alpha <= 0.005 {
@@ -600,7 +618,10 @@ pub(crate) fn paint_indeterminate(w: &mut Window, bounds: Bounds<Pixels>, time: 
         let cr = (bh * 0.5).min(3.0);
         w.paint_quad(
             fill(
-                Bounds::new(point(px(x0), bounds.top()), size(px(x1 - x0), bounds.size.height)),
+                Bounds::new(
+                    point(px(x0), bounds.top()),
+                    size(px(x1 - x0), bounds.size.height),
+                ),
                 with_alpha(color, alpha),
             )
             .corner_radii(px(cr)),
@@ -631,4 +652,55 @@ pub(crate) fn caret_tri(angle: f32, color: u32) -> impl gpui::IntoElement {
     )
     .size(px(14.))
     .flex_shrink_0()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn transitions_reverse_without_jumping_and_stop_after_a_stall() {
+        let start = Instant::now();
+        let mut t = Transition::settled(0.0, start);
+        t.retarget(1.0, 0.15, start);
+        assert_eq!(t.sample(start), 0.0);
+        let mid = start + Duration::from_millis(40);
+        let before = t.sample(mid);
+        assert!(before > 0.5 && before < 1.0);
+        t.retarget(0.0, 0.15, mid);
+        assert_eq!(t.sample(mid), before);
+        assert!(t.sample(mid + Duration::from_millis(16)) < before);
+        assert_eq!(t.sample(mid + Duration::from_secs(1)), 0.0);
+    }
+
+    #[test]
+    fn navigation_is_continuous_and_resize_is_immediate() {
+        let mut nav = NavIndicator::default();
+        let start = Instant::now();
+        assert_eq!(nav.position(Page::Downloads, 28., start), 28.);
+        assert_eq!(nav.position(Page::Settings, 670., start), 28.);
+        let mid = start + Duration::from_millis(45);
+        let y = nav.position(Page::Settings, 670., mid);
+        assert!(y > 28. && y < 670.);
+        assert_eq!(nav.position(Page::Downloads, 28., mid), y);
+        assert_eq!(nav.position(Page::Downloads, 36., mid), 36.);
+    }
+
+    #[test]
+    fn reduced_motion_settles_controls_progress_and_modals_without_extra_frames() {
+        let a = Animator::new();
+        a.start_page_transition(Page::Downloads, Page::Settings);
+        a.modal_open();
+        a.set_reduced_motion(true);
+        assert_eq!(a.page_enter(), (0., 1.));
+        assert_eq!(a.modal_step(), Some(1.));
+        a.modal_close();
+        assert_eq!(a.modal_step(), None);
+        assert_eq!(a.animate_bool(AnimKey::DetailOpen, true, 0.18), 1.);
+        assert_eq!(a.animate_bool(AnimKey::DetailOpen, false, 0.18), 0.);
+        assert_eq!(a.spring(AnimKey::FooterFrac, 0.65, 24., 0.), 0.65);
+        assert_eq!(a.graph_slide(Uuid::nil(), 1, 0, true), (0., 1.));
+        assert!(!a.take_frame());
+    }
 }
