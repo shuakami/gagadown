@@ -157,7 +157,7 @@ fn toggle(
 ) -> Div {
     let off = if !p.dark { 0xd9d9d9 } else { 0x505050 };
     let t = anim.animate_bool(anim::AnimKey::Toggle(label), on, 0.14);
-    let track = anim::blend_rgb(if p.dark { 0xe0e0e0 } else { 0x333333 }, off, t);
+    let track = anim::blend_rgb(p.accent, off, t);
     let knob_x = 2. + 15. * t;
     let switch = row()
         .id(label)
@@ -174,7 +174,7 @@ fn toggle(
                 .size(px(16.))
                 .shadow_sm()
                 .rounded_full()
-                .bg(rgb(anim::blend_rgb(if p.dark { 0x222222 } else { 0xffffff }, 0xffffff, t))),
+                .bg(rgb(0xffffff)),
         );
     let switch = if enabled {
         switch

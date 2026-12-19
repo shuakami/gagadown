@@ -68,7 +68,7 @@ impl Desktop {
             let accent = if danger {
                 if dark { 0xff827a } else { 0xc23830 }
             } else {
-                if dark { 0xe0e0e0 } else { 0x333333 }
+                p.accent
             };
             let t = self
                 .anim
@@ -81,7 +81,7 @@ impl Desktop {
                 .border_1()
                 .border_color(rgb(anim::blend_rgb(accent, edge, t)))
                 .bg(anim::with_alpha(accent, t))
-                .child(div().size(px(7. * t)).rounded_full().bg(rgb(if dark { 0x222222 } else { 0xffffff })));
+                .child(div().size(px(7. * t)).rounded_full().bg(rgb(0xffffff)));
             list = list.child(
                 row()
                     .id(("rm-mode", i))
@@ -173,8 +173,8 @@ impl Desktop {
             .px(px(14.))
             .rounded_full()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(if permanent { 0xffffff } else { surface }))
-            .bg(rgb(if permanent { 0xc73b37 } else { text })),
+            .text_color(rgb(0xffffff))
+            .bg(rgb(if permanent { 0xc73b37 } else { p.accent })),
         );
         col()
             .p(px(22.))
