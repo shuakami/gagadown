@@ -107,15 +107,10 @@ fn button(
 }
 
 fn group(p: Pal, title: &'static str, items: Vec<Div>) -> Div {
-    let mut card = col()
-        .rounded(px(11.))
-        .bg(rgb(p.panel))
-        .border_1()
-        .border_color(rgb(if !p.dark { 0xf6f6f6 } else { 0x242424 }))
-        .flex_shrink_0();
+    let mut card = p.surface();
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
-            card = card.child(div().mx(px(17.)).h(px(1.)).bg(rgb(p.line)).flex_shrink_0());
+            card = card.child(div().mx(px(18.)).h(px(1.)).bg(anim::with_alpha(p.text, 0.027)).flex_shrink_0());
         }
         card = card.child(item);
     }
@@ -238,7 +233,7 @@ impl Desktop {
                 menu = menu.child(
                     style.item((id, index), false, None)
                         .child(div().flex_1().truncate().child(text))
-                        .when(current == value, |d| d.child("✓"))
+                        .when(current == value, |d| d.child(icon(ic::CHECK, 16.)))
                         .on_click(cx.listener(move |a, _, _, cx| {
                             a.controls.menu = None;
                             apply(&mut a.draft, value);
@@ -667,56 +662,31 @@ impl Desktop {
     }
 
     fn about(&self, p: Pal, cx: &Context<Self>) -> Div {
-        let (count, total) = self
-            .views
-            .iter()
-            .filter(|v| v.status == Status::Completed)
-            .fold((0usize, 0u64), |(n, t), v| (n + 1, t + v.size.unwrap_or(0)));
-        let links = row()
-            .gap(px(12.))
-            .child(link(p, cx, "data", tr("打开数据目录"), |a, _| {
-                a.open_path(a.engine.data_dir())
-            }))
-            .child(link(p, cx, "repo", "GitHub", |_, cx| {
-                cx.open_url("https://github.com/shuakami/gagadown")
-            }))
+        let stage = self.update.lock().clone();
+        let update = if let update::Stage::Downloading(n) = stage {
+            control(p, ui::button_content(cx, "check", ui::update_progress(n), |_, _, _| {}))
+        } else {
+            button(p, cx, "check", self.update_label(), |a, _, _| a.start_update())
+        };
+        let links = row().gap(px(15.)).flex_wrap()
+            .child(link(p, cx, "data", tr("打开数据目录"), |a, _| a.open_path(a.engine.data_dir())))
+            .child(link(p, cx, "repo", "GitHub", |_, cx| cx.open_url("https://github.com/shuakami/gagadown")))
             .child(link(p, cx, "privacy", tr("隐私政策"), |_, cx| {
                 cx.open_url("https://github.com/shuakami/gagadown/blob/main/docs/privacy-policy.md")
-            }))
-            .child(div().flex_1())
-            .child(
-                p.sub(trf("已完成 {} 个下载，共 {}", &[&count, &bytes(total)]))
-                    .text_size(px(11.5))
-                    .text_right()
-                    .line_height(px(15.)),
-            );
-        let mut body = col()
-            .flex_1()
-            .text_size(px(13.))
-            .line_height(px(19.))
-            .child(
-                row()
-                    .h(px(30.))
-                    .child(heading("GaGaDown").text_size(px(20.)))
-                    .child(p.sub(format!("v{}", env!("CARGO_PKG_VERSION"))))
-                    .child(div().flex_1())
-                    .child(button(p, cx, "check", self.update_label(), |a, _, _| a.start_update()))
-                    .child(link(p, cx, "quit", tr("退出"), |_, cx| cx.quit())),
-            )
-            .child(div().mt_1().opacity(0.78).child("To see a World in a Grain of Sand"))
-            .child(div().opacity(0.78).child("And a Heaven in a Wild Flower"))
-            .child(p.sub("— William Blake").text_size(px(11.5)))
-            .child(links.mt(px(10.)));
-        if let update::Stage::Failed(e) = &*self.update.lock() {
-            body = body.child(p.sub(e.clone()).text_color(rgb(p.red)));
+            }));
+        let mut body = col().flex_1().gap(px(9.))
+            .child(row().gap(px(8.))
+                .child(heading("GaGaDown").text_size(px(18.)))
+                .child(p.sub(format!("v{}", env!("CARGO_PKG_VERSION"))).text_size(px(12.))))
+            .child(links);
+        if let update::Stage::Failed(e) = stage {
+            body = body.child(p.sub(e).text_color(rgb(p.red)));
         }
-        row()
-            .min_h(px(150.))
-            .py_3()
-            .pr(px(20.))
-            .gap_0()
-            .child(row().w(px(140.)).justify_center().child(ui::logo(88.)))
+        row().px(px(18.)).py(px(19.)).gap(px(15.))
+            .child(div().size(px(50.)).flex_shrink_0().child(ui::logo(50.)))
             .child(body)
+            .child(row().flex_shrink_0().gap(px(9.)).child(update)
+                .child(button(p, cx, "quit", tr("退出"), |_, _, cx| cx.quit())))
     }
 }
 
@@ -744,10 +714,10 @@ fn link(
     div()
         .id(id)
         .cursor_pointer()
-        .text_color(rgb(p.text))
-        .underline()
+        .text_color(rgb(p.weak))
         .text_size(px(12.5))
-        .hover(|d| d.opacity(0.78))
+        .line_height(px(18.))
+        .hover(move |d| d.text_color(rgb(p.text)))
         .on_click(cx.listener(move |a, _, _, cx| action(a, cx)))
         .child(label)
 }

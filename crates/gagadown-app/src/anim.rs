@@ -1,16 +1,13 @@
 use crate::Page;
-use gpui::{
-    Bounds, ContentMask, PathBuilder, Pixels, Point, Rgba, Styled as _, Window, fill, point, px,
-    rgba, size,
-};
+use gpui::{Bounds, ContentMask, Pixels, Rgba, Window, fill, point, px, rgba, size};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use uuid::Uuid;
 
 pub(crate) const MENU_SECS: f32 = 0.15;
-const PAGE_TRANSITION_SECS: f32 = 0.18;
-const PAGE_TRANSITION_OFFSET: f32 = 5.0;
+const NAV_SECS: f32 = 0.18;
+const PAGE_BLEND_SECS: f32 = 0.125;
 const NAV_INDICATOR_HEIGHT: f32 = 48.0;
 const MODAL_ENTER: f32 = 0.16;
 const MODAL_EXIT: f32 = 0.11;
@@ -80,7 +77,7 @@ pub(crate) enum AnimKey {
     Menu(&'static str),
     RemoveChoice(usize),
     GroupOpen(usize),
-    DetailOpen,
+    DetailAction(Uuid, bool),
     ExtTab(usize),
     UpdateFill,
     FooterFrac,
@@ -112,6 +109,10 @@ impl Transition {
     }
 
     fn sample(&self, now: Instant) -> f32 {
+        self.sample_with(now, enter)
+    }
+
+    fn sample_with(&self, now: Instant, curve: fn(f32) -> f32) -> f32 {
         if self.duration == 0.0 {
             return self.target;
         }
@@ -119,13 +120,17 @@ impl Transition {
         if elapsed >= self.duration {
             return self.target;
         }
-        self.from + (self.target - self.from) * enter(elapsed / self.duration)
+        self.from + (self.target - self.from) * curve(elapsed / self.duration)
     }
 
     // Retarget from the current visual value, including mid-flight reversals.
     fn retarget(&mut self, target: f32, duration: f32, now: Instant) {
+        self.retarget_with(target, duration, now, enter);
+    }
+
+    fn retarget_with(&mut self, target: f32, duration: f32, now: Instant, curve: fn(f32) -> f32) {
         if self.target != target {
-            self.from = self.sample(now);
+            self.from = self.sample_with(now, curve);
             self.target = target;
             self.started = now;
             self.duration = duration * (target - self.from).abs().min(1.0).sqrt();
@@ -133,10 +138,56 @@ impl Transition {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PageTransition {
-    started: Instant,
-    direction: f32,
+// A page is an opaque surface. Keep the lower surface solid and composite
+// the destination over it once. Fading both layers would expose the backdrop.
+struct PageBlend {
+    base: Page,
+    target: Page,
+    mix: Transition,
+}
+
+fn dissolve(t: f32) -> f32 {
+    cubic_bezier(t, 0.24, 0.08, 0.24, 1.)
+}
+
+impl PageBlend {
+    fn settled(page: Page, now: Instant) -> Self {
+        Self {
+            base: page,
+            target: page,
+            mix: Transition::settled(1., now),
+        }
+    }
+
+    fn update(&mut self, target: Page, now: Instant) -> Option<(Page, f32)> {
+        let t = self.mix.sample_with(now, dissolve);
+        if self.target != target {
+            // A reversal retains both contributions. On a third destination,
+            // keep the dominant page and bound layout work to two pages.
+            let (base, start) = if self.base == target && self.base != self.target {
+                (self.target, 1. - t)
+            } else if t < 0.5 {
+                (self.base, 0.)
+            } else {
+                (self.target, 0.)
+            };
+            self.base = base;
+            self.target = target;
+            self.mix = Transition::settled(start, now);
+            self.mix.retarget_with(1., PAGE_BLEND_SECS, now, dissolve);
+        }
+        let mix = self.mix.sample_with(now, dissolve);
+        if mix >= 1. || self.base == target {
+            self.base = target;
+            None
+        } else {
+            Some((self.base, mix))
+        }
+    }
+}
+
+fn drawer(t: f32) -> f32 {
+    cubic_bezier(t, 0.32, 0.72, 0., 1.)
 }
 
 #[derive(Default)]
@@ -151,7 +202,7 @@ impl NavIndicator {
             .y
             .get_or_insert_with(|| Transition::settled(target, now));
         if self.page != Some(page) {
-            y.retarget(target, PAGE_TRANSITION_SECS, now);
+            y.retarget(target, NAV_SECS, now);
             self.page = Some(page);
         } else if target != y.target {
             // A resize should move the indicator with its button immediately.
@@ -166,13 +217,14 @@ struct AnimInner {
     springs: HashMap<AnimKey, SpringState>,
     bools: HashMap<AnimKey, Transition>,
     since: HashMap<AnimKey, (bool, Option<Instant>)>,
-    page: Option<PageTransition>,
-    welcome_pending: bool,
+    page: Option<PageBlend>,
     nav: NavIndicator,
     modal_fade: Option<Transition>,
     reduced: bool,
     graph_sample: Option<(Uuid, usize, u32, Instant)>,
     last_detail: Option<Uuid>,
+    drawer: Option<Transition>,
+    detail_change: Option<Instant>,
     popup_pending: HashSet<Uuid>,
     popup_bound_at: HashMap<Uuid, Instant>,
     needs_frame: bool,
@@ -189,12 +241,13 @@ impl Animator {
             bools: HashMap::new(),
             since: HashMap::new(),
             page: None,
-            welcome_pending: false,
             nav: NavIndicator::default(),
             modal_fade: None,
             reduced: false,
             graph_sample: None,
             last_detail: None,
+            drawer: None,
+            detail_change: None,
             popup_pending: HashSet::new(),
             popup_bound_at: HashMap::new(),
             needs_frame: false,
@@ -223,6 +276,8 @@ impl Animator {
         let mut inner = self.0.lock();
         if reduced && !inner.reduced {
             inner.page = None;
+            inner.drawer = None;
+            inner.detail_change = None;
             inner.nav = NavIndicator::default();
             inner.graph_sample = None;
             inner.springs.clear();
@@ -334,60 +389,20 @@ impl Animator {
         s.1.map(|at| now.saturating_duration_since(at).as_secs_f32())
     }
 
-    pub(crate) fn start_page_transition(&self, from: Page, to: Page) {
-        if from == to || self.reduced() {
-            return;
-        }
-        let direction = if page_order(to) >= page_order(from) {
-            1.0
-        } else {
-            -1.0
-        };
+    // Called once per main-window frame. A delayed frame never leaves the
+    // viewport empty, and navigating within a page never restarts the blend.
+    pub(crate) fn page_underlay(&self, target: Page) -> Option<(Page, f32)> {
         let mut inner = self.0.lock();
-        inner.page = Some(PageTransition {
-            started: Instant::now(),
-            direction,
-        });
-        inner.needs_frame = true;
-    }
-
-    pub(crate) fn mark_welcome_transition(&self) {
-        self.0.lock().welcome_pending = true;
-    }
-
-    pub(crate) fn check_welcome_transition(&self, has_tasks: bool) {
-        let mut inner = self.0.lock();
-        if inner.welcome_pending {
-            inner.welcome_pending = false;
-            if has_tasks && !inner.reduced {
-                inner.page = Some(PageTransition {
-                    started: Instant::now(),
-                    direction: 1.0,
-                });
-                inner.needs_frame = true;
-            }
+        if inner.reduced {
+            return None;
         }
-    }
-
-    /// Returns `(offset_y_px, opacity)` for the active page transition.
-    pub(crate) fn page_enter(&self) -> (f32, f32) {
         let now = Instant::now();
-        let mut inner = self.0.lock();
-        let Some(tr) = inner.page else {
-            return (0.0, 1.0);
-        };
-        let raw = (now.saturating_duration_since(tr.started).as_secs_f32() / PAGE_TRANSITION_SECS)
-            .clamp(0.0, 1.0);
-        let enter = enter(raw);
-        if raw >= 1.0 {
-            inner.page = None;
-            return (0.0, 1.0);
-        }
-        inner.needs_frame = true;
-        (
-            (1.0 - enter) * PAGE_TRANSITION_OFFSET * tr.direction,
-            0.55 + 0.45 * enter,
-        )
+        let blend = inner
+            .page
+            .get_or_insert_with(|| PageBlend::settled(target, now));
+        let layers = blend.update(target, now);
+        inner.needs_frame |= layers.is_some();
+        layers
     }
 
     pub(crate) fn nav_indicator(&self, page: Page, target: f32) -> (f32, f32) {
@@ -510,20 +525,43 @@ impl Animator {
         1.0 - ease_out_cubic(t / 0.16)
     }
 
-    pub(crate) fn detail_panel(&self, selected: Option<Uuid>) -> Option<(Uuid, f32)> {
-        {
-            let mut inner = self.0.lock();
-            if let Some(id) = selected {
-                inner.last_detail = Some(id);
-            }
-        }
-        let t = self.animate_bool(AnimKey::DetailOpen, selected.is_some(), 0.18);
+    // Width follows the drawer curve. Selecting another file updates just the
+    // body, without closing the inspector or resizing the list a second time.
+    pub(crate) fn detail_panel(&self, selected: Option<Uuid>) -> Option<(Uuid, f32, f32)> {
+        let now = Instant::now();
         let mut inner = self.0.lock();
-        if selected.is_none() && t <= 0.001 {
+        if inner.reduced {
+            inner.last_detail = selected;
+            return selected.map(|id| (id, 1., 1.));
+        }
+        if let Some(id) = selected {
+            if inner.last_detail.is_some_and(|old| old != id) {
+                inner.detail_change = Some(now);
+            }
+            inner.last_detail = Some(id);
+        }
+        let id = inner.last_detail?;
+        let open = selected.is_some();
+        let target = if open { 1. } else { 0. };
+        let state = inner
+            .drawer
+            .get_or_insert_with(|| Transition::settled(0., now));
+        state.retarget_with(target, if open { 0.25 } else { 0.18 }, now, drawer);
+        let t = state.sample_with(now, drawer);
+        if !open && t <= 0.001 {
             inner.last_detail = None;
+            inner.detail_change = None;
             return None;
         }
-        inner.last_detail.map(|id| (id, t))
+        let change = inner
+            .detail_change
+            .map(|at| enter(now.duration_since(at).as_secs_f32() / 0.15))
+            .unwrap_or(1.);
+        inner.needs_frame |= t != target || change < 1.;
+        if change >= 1. {
+            inner.detail_change = None;
+        }
+        Some((id, t, change))
     }
 
     pub(crate) fn drop_popup(&self, key: Uuid) {
@@ -541,20 +579,13 @@ impl Animator {
             | AnimKey::GraphScale(id) => live_ids.contains(id),
             _ => true,
         });
+        inner
+            .bools
+            .retain(|k, _| !matches!(k, AnimKey::DetailAction(id, _) if !live_ids.contains(id)));
         inner.since.retain(|k, _| match k {
             AnimKey::TaskDone(id) => live_ids.contains(id),
             _ => true,
         });
-    }
-}
-
-fn page_order(page: Page) -> usize {
-    match page {
-        Page::Downloads => 0,
-        Page::Trash => 1,
-        Page::Cache => 2,
-        Page::Extension => 3,
-        Page::Settings => 4,
     }
 }
 
@@ -629,31 +660,6 @@ pub(crate) fn paint_indeterminate(
     }
 }
 
-/// Filled triangle caret rotated `angle` radians clockwise around center (`0` points down).
-pub(crate) fn caret_tri(angle: f32, color: u32) -> impl gpui::IntoElement {
-    gpui::canvas(
-        |_, _, _| (),
-        move |bounds, _, w, _| {
-            let cx = f32::from(bounds.left()) + f32::from(bounds.size.width) * 0.5;
-            let cy = f32::from(bounds.top()) + f32::from(bounds.size.height) * 0.5;
-            let (si, co) = angle.sin_cos();
-            let rp = |dx: f32, dy: f32| -> Point<Pixels> {
-                point(px(cx + dx * co - dy * si), px(cy + dx * si + dy * co))
-            };
-            let mut pb = PathBuilder::fill();
-            pb.move_to(rp(-4.5, -2.5));
-            pb.line_to(rp(4.5, -2.5));
-            pb.line_to(rp(0.0, 2.8));
-            pb.close();
-            if let Ok(path) = pb.build() {
-                w.paint_path(path, gpui::rgb(color));
-            }
-        },
-    )
-    .size(px(14.))
-    .flex_shrink_0()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,17 +694,70 @@ mod tests {
     }
 
     #[test]
+    fn reversing_a_drawer_preserves_position() {
+        let now = Instant::now();
+        let mid = now + Duration::from_millis(64);
+        let mut panel = Transition::settled(0., now);
+        panel.retarget_with(1., 0.25, now, drawer);
+        let at = panel.sample_with(mid, drawer);
+        assert!(at > 0. && at < 1.);
+        panel.retarget_with(0., 0.18, mid, drawer);
+        assert_eq!(panel.sample_with(mid, drawer), at);
+        assert_eq!(
+            panel.sample_with(mid + Duration::from_millis(200), drawer),
+            0.
+        );
+    }
+
+    #[test]
+    fn page_blend_keeps_a_solid_base_and_reverses_from_the_visible_mix() {
+        let now = Instant::now();
+        let mut pages = PageBlend::settled(Page::Downloads, now);
+        assert!(pages.update(Page::Downloads, now).is_none());
+        let mut prev = 0.;
+        for ms in 0..=60 {
+            let (base, t) = pages
+                .update(Page::Settings, now + Duration::from_millis(ms))
+                .unwrap();
+            assert!(base == Page::Downloads && t >= prev && t < 1.);
+            prev = t;
+        }
+        let mid = now + Duration::from_millis(60);
+        let (base, t) = pages.update(Page::Downloads, mid).unwrap();
+        assert!(base == Page::Settings && (prev + t - 1.).abs() < 1e-6);
+        let (base, _) = pages.update(Page::Trash, mid).unwrap();
+        assert!(base == Page::Settings);
+        assert!(
+            pages
+                .update(Page::Trash, mid + Duration::from_millis(125))
+                .is_none()
+        );
+        assert!(
+            pages
+                .update(Page::Trash, mid + Duration::from_secs(1))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn reduced_motion_settles_controls_progress_and_modals_without_extra_frames() {
         let a = Animator::new();
-        a.start_page_transition(Page::Downloads, Page::Settings);
+        assert!(a.page_underlay(Page::Downloads).is_none());
+        assert!(a.page_underlay(Page::Settings).is_some());
         a.modal_open();
         a.set_reduced_motion(true);
-        assert_eq!(a.page_enter(), (0., 1.));
+        assert!(a.page_underlay(Page::Settings).is_none());
         assert_eq!(a.modal_step(), Some(1.));
         a.modal_close();
         assert_eq!(a.modal_step(), None);
-        assert_eq!(a.animate_bool(AnimKey::DetailOpen, true, 0.18), 1.);
-        assert_eq!(a.animate_bool(AnimKey::DetailOpen, false, 0.18), 0.);
+        assert_eq!(
+            a.animate_bool(AnimKey::DetailAction(Uuid::nil(), true), true, 0.18),
+            1.
+        );
+        assert_eq!(
+            a.animate_bool(AnimKey::DetailAction(Uuid::nil(), true), false, 0.18),
+            0.
+        );
         assert_eq!(a.spring(AnimKey::FooterFrac, 0.65, 24., 0.), 0.65);
         assert_eq!(a.graph_slide(Uuid::nil(), 1, 0, true), (0., 1.));
         assert!(!a.take_frame());

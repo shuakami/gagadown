@@ -29,10 +29,13 @@ use std::collections::{HashMap, HashSet};
 mod anim;
 mod diagnostics;
 #[cfg(windows)]
+mod file_drag;
+#[cfg(windows)]
 mod file_icons;
 mod input;
 mod platform;
 mod settings;
+mod server;
 mod ui;
 mod windows;
 const URL_INPUT_HINT: &str = "粘贴下载链接或搜索";
@@ -137,6 +140,7 @@ impl MockDownloadPreview {
             segments,
             splits: 3,
             history: Vec::new(),
+            transfer: Vec::new(),
             route: Some("DEV MOCK".into()),
             route_latency_ms: Some(12),
             created_at: self.created_at,
@@ -145,6 +149,7 @@ impl MockDownloadPreview {
             file_missing: false,
             ranges: true,
             avg_speed: speed,
+            elapsed_secs: elapsed as f64,
             log: Vec::new(),
         }
     }
@@ -281,82 +286,9 @@ async fn uapi(c: &reqwest::Client, host: &str) -> Option<(String, String)> {
     }
     let j: serde_json::Value = r.json().await.ok()?;
     let ip = j["ip"].as_str()?.to_string();
-    let country = j["region"]
-        .as_str()
-        .unwrap_or_default()
-        .split_whitespace()
-        .next()
-        .unwrap_or_default();
-    Some((ip, country_code(country).unwrap_or_default().to_string()))
-}
-
-fn country_code(name: &str) -> Option<&'static str> {
-    const T: &[(&str, &str)] = &[
-        ("中国", "cn"),
-        ("香港", "hk"),
-        ("中国香港", "hk"),
-        ("澳门", "mo"),
-        ("中国澳门", "mo"),
-        ("台湾", "tw"),
-        ("中国台湾", "tw"),
-        ("美国", "us"),
-        ("日本", "jp"),
-        ("韩国", "kr"),
-        ("新加坡", "sg"),
-        ("英国", "gb"),
-        ("德国", "de"),
-        ("法国", "fr"),
-        ("荷兰", "nl"),
-        ("加拿大", "ca"),
-        ("澳大利亚", "au"),
-        ("俄罗斯", "ru"),
-        ("印度", "in"),
-        ("爱尔兰", "ie"),
-        ("瑞典", "se"),
-        ("瑞士", "ch"),
-        ("芬兰", "fi"),
-        ("挪威", "no"),
-        ("丹麦", "dk"),
-        ("意大利", "it"),
-        ("西班牙", "es"),
-        ("葡萄牙", "pt"),
-        ("波兰", "pl"),
-        ("比利时", "be"),
-        ("奥地利", "at"),
-        ("捷克", "cz"),
-        ("乌克兰", "ua"),
-        ("土耳其", "tr"),
-        ("以色列", "il"),
-        ("阿联酋", "ae"),
-        ("沙特阿拉伯", "sa"),
-        ("巴西", "br"),
-        ("墨西哥", "mx"),
-        ("阿根廷", "ar"),
-        ("智利", "cl"),
-        ("南非", "za"),
-        ("新西兰", "nz"),
-        ("马来西亚", "my"),
-        ("泰国", "th"),
-        ("越南", "vn"),
-        ("印度尼西亚", "id"),
-        ("菲律宾", "ph"),
-        ("卢森堡", "lu"),
-        ("罗马尼亚", "ro"),
-        ("匈牙利", "hu"),
-        ("希腊", "gr"),
-        ("保加利亚", "bg"),
-        ("立陶宛", "lt"),
-        ("拉脱维亚", "lv"),
-        ("爱沙尼亚", "ee"),
-        ("冰岛", "is"),
-        ("哈萨克斯坦", "kz"),
-        ("巴基斯坦", "pk"),
-        ("孟加拉", "bd"),
-        ("埃及", "eg"),
-        ("尼日利亚", "ng"),
-        ("肯尼亚", "ke"),
-    ];
-    T.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+    let region = j["region"].as_str().or_else(|| j["country"].as_str())
+        .or_else(|| j["country_code"].as_str()).unwrap_or_default();
+    Some((ip, server::region_code(region).to_owned()))
 }
 
 fn lang_options() -> [(LangPref, &'static str); 3] {
@@ -522,12 +454,16 @@ enum Signal {
     Refresh,
     RestoreFailed,
     OpenFailed(std::io::Error),
+    LocationOpened(Uuid),
     Cache(CacheReport),
     Folder(bool, std::path::PathBuf),
     Geo(String, Option<(String, String)>),
 }
 
 struct ErrorReport {
+    id: Uuid,
+    expanded: bool,
+    copied: bool,
     name: String,
     summary: String,
     text: String,
@@ -571,6 +507,8 @@ struct Desktop {
     language_menu: bool,
     controls: settings::Controls,
     detail_width: f32,
+    connection_details: bool,
+    detail_feedback: [Option<(Uuid, Instant)>; 2],
     resizing: bool,
     anim: anim::Animator,
     downloads_scroll: gpui::ScrollHandle,
@@ -589,9 +527,8 @@ struct Desktop {
     file_icons: file_icons::FileIcons,
     #[cfg(windows)]
     shell_worker: std::cell::LazyCell<Option<shell_worker::Worker>>,
-    toasts: Vec<(u64, Instant, String, bool)>,
-    toast_seq: u64,
-    toast_scheduled: u64,
+    toasts: Vec<ui::Toast>,
+    toast_wake: Option<Instant>,
     browsers: std::cell::LazyCell<Vec<Browser>>,
     ext_guide: Option<ExtGuide>,
     update: update::State,
@@ -659,7 +596,9 @@ impl Desktop {
             browser_tab: 0,
             language_menu: false,
             controls: settings::Controls::default(),
-            detail_width: 320.,
+            detail_width: 348.,
+            connection_details: false,
+            detail_feedback: [None; 2],
             resizing: false,
             anim: anim::Animator::new(),
             downloads_scroll: gpui::ScrollHandle::new(),
@@ -678,8 +617,7 @@ impl Desktop {
             #[cfg(windows)]
             shell_worker: std::cell::LazyCell::new(shell_worker::Worker::new),
             toasts: Vec::new(),
-            toast_seq: 0,
-            toast_scheduled: 0,
+            toast_wake: None,
             browsers: std::cell::LazyCell::new(browsers),
             ext_guide: None,
             cache: None,
@@ -813,6 +751,9 @@ impl Desktop {
         });
         self.views = views;
         if rows_changed {
+            if let Some(id) = self.selected {
+                self.lookup_server(id);
+            }
             self.rows.get_mut().take();
             let live_ids: HashSet<Uuid> = self.views.iter().map(|v| v.id).collect();
             self.anim.prune_tasks(&live_ids);
@@ -824,8 +765,6 @@ impl Desktop {
         if self.task_menu.as_ref().is_some_and(|m| !m.is_current(&self.views)) {
             self.task_menu = None;
         }
-        self.anim
-            .check_welcome_transition(!self.views.is_empty() || !self.handoff_fails.is_empty());
         // A popup may have been bound after this snapshot started.
         if !self.refresh_pending {
             self.close_missing_popups(cx);
@@ -840,10 +779,12 @@ impl Desktop {
         if icons_changed {
             self.sync_file_icons(cx);
         }
-        self.toasts
-            .retain(|(_, at, _, _)| at.elapsed().as_secs_f32() < 4.0);
         for n in self.engine.take_notices() {
-            self.toast(n.text, false);
+            if let Some(reason) = n.error {
+                self.error_toast(n.text, reason);
+            } else {
+                self.toast(n.text, false);
+            }
         }
         let api_error = self.api_error.lock().take();
         if let Some(error) = api_error {
@@ -855,9 +796,13 @@ impl Desktop {
     fn select(&mut self, id: Uuid) {
         self.downloads_scroll.set_offset(Default::default());
         self.selected = Some(id);
+        self.lookup_server(id);
+    }
+
+    fn lookup_server(&mut self, id: Uuid) {
         if let Some(v) = self.views.iter().find(|v| v.id == id) {
-            let host = v.host.clone();
-            if !self.geo.contains_key(&host) && !v.url.starts_with("mock:") {
+            if !v.host.is_empty() && !self.geo.contains_key(&v.host) && !v.url.starts_with("mock:") {
+                let host = v.host.clone();
                 self.geo.insert(host.clone(), None);
                 let tx = self.tx.clone();
                 self.rt.spawn(async move {
@@ -967,16 +912,6 @@ impl Desktop {
             .is_some_and(|t| gagadown_core::task::now_secs().saturating_sub(t) < 150)
     }
 
-    fn toast(&mut self, s: impl Into<String>, bad: bool) {
-        self.toast_seq = self.toast_seq.wrapping_add(1);
-        self.toasts
-            .push((self.toast_seq, Instant::now(), s.into(), bad));
-        if self.toasts.len() > 4 {
-            let excess = self.toasts.len() - 4;
-            self.toasts.drain(..excess);
-        }
-    }
-
     fn add_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).content.to_string();
         if self.input.read(cx).composing() {
@@ -991,7 +926,6 @@ impl Desktop {
                 Err(e) => self.toast(format!("{e}"), true),
             }
         }
-        let was_empty = self.views.is_empty() && self.handoff_fails.is_empty();
         if added == 0 && !text.contains("://") {
             if dev_mode() && !text.trim().is_empty() {
                 let label: String = text.trim().chars().take(24).collect();
@@ -1003,11 +937,6 @@ impl Desktop {
                     paused_duration: Duration::ZERO,
                     created_at: now_secs(),
                 };
-                if was_empty {
-                    self.anim.mark_welcome_transition();
-                } else {
-                    self.anim.start_page_transition(self.page, Page::Downloads);
-                }
                 self.page = Page::Downloads;
                 self.mock_preview = Some(preview);
                 self.input.update(cx, |field, cx| field.reset(window, cx));
@@ -1020,11 +949,6 @@ impl Desktop {
         if added > 0 || text.contains("://") {
             self.downloads_scroll.set_offset(Default::default());
             self.input.update(cx, |field, cx| field.reset(window, cx));
-            if was_empty {
-                self.anim.mark_welcome_transition();
-            } else {
-                self.anim.start_page_transition(self.page, Page::Downloads);
-            }
             self.page = Page::Downloads;
         }
     }
@@ -1075,6 +999,9 @@ impl Desktop {
             }
             Act::ErrorInfo => {
                 self.report = v.error.as_ref().map(|e| ErrorReport {
+                    id,
+                    expanded: false,
+                    copied: false,
                     name: v.filename.clone(),
                     summary: e.summary(),
                     text: error_report(v, e),
@@ -1247,15 +1174,9 @@ fn main() {
     let app_engine = engine.clone();
     let engine_dir = engine.data_dir().to_owned();
     app.with_quit_mode(QuitMode::Explicit).run(move |cx| {
-        for (name, bytes) in [
-            ("Inter", include_bytes!("../../../assets/Inter.ttf").as_slice()),
-            // Keep a dummy U+006D ('m') glyph in Phosphor.ttf: GPUI's Linux CosmicTextSystem
-            // skips any primary font face whose charmap lacks 'm'.
-            ("Phosphor", include_bytes!("../../../assets/Phosphor.ttf").as_slice()),
-        ] {
-            if let Err(err) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(bytes)]) {
-                tracing::warn!("Failed to load {name}: {err}");
-            }
+        let inter = include_bytes!("../../../assets/Inter.ttf").as_slice();
+        if let Err(err) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(inter)]) {
+            tracing::warn!("Failed to load Inter: {err}");
         }
         input::bind_keys(cx);
         #[cfg(not(windows))]
@@ -1321,6 +1242,11 @@ fn main() {
                             Signal::Show => app.show_main(cx),
                             Signal::Refresh => {}
                             Signal::RestoreFailed => app.toast(tr("无法恢复"), true),
+                            Signal::LocationOpened(id) => {
+                                if app.selected == Some(id) && app.page == Page::Downloads {
+                                    app.confirm_detail(id, true, cx);
+                                }
+                            }
                             Signal::OpenFailed(error) => {
                                 app.toast(trf("打开失败：{}", &[&error]), true);
                                 if app.main.is_none() {
@@ -1341,6 +1267,7 @@ fn main() {
                             }
                             Signal::Geo(host, geo) => {
                                 app.geo.insert(host, geo);
+                                cx.notify();
                             }
                         }
                         app.refresh(cx);

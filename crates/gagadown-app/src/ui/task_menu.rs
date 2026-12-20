@@ -25,7 +25,7 @@ enum Command {
 struct Item {
     command: Command,
     label: &'static str,
-    glyph: &'static str,
+    glyph: ic::Icon,
     divider: bool,
 }
 
@@ -334,10 +334,10 @@ mod tests {
 
     #[test]
     fn visible_rows_include_viewport_after_scroll_or_filter() {
-        assert!(visible_rows(85, 1200., 720.).len() < 25);
+        assert!(visible_rows(85, 1200., 720., TASK_HEIGHT).len() < 25);
         for count in [0, 1, 20, 85, 1000] {
             for top in [-300., 0., 55., 1200., 5000.] {
-                let visible = visible_rows(count, top, 720.);
+                let visible = visible_rows(count, top, 720., TASK_HEIGHT);
                 assert!(visible.start <= visible.end && visible.end <= count);
                 for i in 0..count {
                     let y = i as f32 * TASK_HEIGHT - top;

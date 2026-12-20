@@ -89,5 +89,24 @@ async fn small_stalled_tail_resumes_at_first_unwritten_byte() {
     assert_eq!(task.status, Status::Completed, "{:?}", task.error);
     assert!(observed.load(Ordering::Relaxed));
     assert_eq!(std::fs::read(task.path.unwrap()).unwrap(), *expected);
+    assert!(task.transfer.len() >= 3);
+    assert_eq!(task.transfer[0], [0, 0, 0]);
+    assert_eq!(task.transfer.last().unwrap()[1..], [SIZE as u64; 2]);
+    assert!(
+        task.transfer
+            .windows(2)
+            .all(|w| { w[0][0] < w[1][0] && w[0][1] <= w[1][1] && w[0][2] <= w[1][2] })
+    );
+    let record = engine.inner.tasks.read()[0].snapshot_record();
+    let mut json = serde_json::to_value(record).unwrap();
+    let saved: gagadown_core::task::TaskRecord = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(saved.transfer, task.transfer);
+    assert_eq!(saved.splits, task.splits);
+    // Records saved before the details chart have neither field.
+    json.as_object_mut().unwrap().remove("transfer");
+    json.as_object_mut().unwrap().remove("splits");
+    let old: gagadown_core::task::TaskRecord = serde_json::from_value(json).unwrap();
+    assert!(old.transfer.is_empty());
+    assert_eq!(old.splits, 0);
     engine.shutdown().await;
 }

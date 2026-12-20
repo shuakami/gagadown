@@ -3,21 +3,27 @@ use std::{io, path::Path};
 
 impl Desktop {
     pub(super) fn open_path(&self, path: &Path) {
-        self.dispatch_shell(path, open);
+        self.dispatch_shell(path, open, None);
     }
 
     pub(super) fn reveal(&self, path: &Path) {
-        self.dispatch_shell(path, reveal);
+        self.dispatch_shell(path, reveal, None);
+    }
+
+    pub(super) fn reveal_detail(&self, id: uuid::Uuid, path: &Path, select: bool) {
+        self.dispatch_shell(path, if select { reveal } else { open }, Some(id));
     }
 
     // Shell handlers may pump native messages. Running them inside a GPUI input
     // callback can re-enter App::update while the app is already mutably borrowed.
-    fn dispatch_shell(&self, path: &Path, action: fn(&Path) -> io::Result<()>) {
+    fn dispatch_shell(&self, path: &Path, action: fn(&Path) -> io::Result<()>, detail: Option<uuid::Uuid>) {
         let target = path.to_owned();
         let tx = self.tx.clone();
         let job = move || {
             if let Err(error) = action(&target) {
                 let _ = tx.try_send(Signal::OpenFailed(error));
+            } else if let Some(id) = detail {
+                let _ = tx.try_send(Signal::LocationOpened(id));
             }
         };
         #[cfg(windows)]

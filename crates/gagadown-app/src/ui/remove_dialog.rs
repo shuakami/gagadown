@@ -1,6 +1,6 @@
 use super::*;
 
-const MODES: [(RemoveMode, &str, &str); 3] = [
+const MODES: [(RemoveMode, &str, ic::Icon); 3] = [
     (RemoveMode::KeepFiles, "保留本地文件", ic::FOLDER_OPEN),
     (RemoveMode::TrashFiles, "将文件移到回收站", ic::TRASH),
     (RemoveMode::DeleteFiles, "永久删除文件", ic::FILE_X),
@@ -17,9 +17,6 @@ impl Desktop {
     fn finish_removal(&mut self, id: Uuid, mode: RemoveMode, cx: &mut Cx) {
         if self.anim.modal_closing() || self.removing != Some(id) {
             return;
-        }
-        if self.page == Page::Downloads && self.views.len() == 1 && self.handoff_fails.is_empty() {
-            self.anim.mark_welcome_transition();
         }
         self.remove(id, mode);
         self.anim.modal_close();

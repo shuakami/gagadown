@@ -40,6 +40,7 @@ pub struct Shared {
     pub received: AtomicU64,
     pub speed: AtomicU64,
     pub history: Mutex<VecDeque<f32>>,
+    pub transfer: Mutex<Vec<[u64; 3]>>,
     pub single: AtomicBool,
     /// Bytes written in single-stream mode (no table).
     pub stream_done: AtomicU64,
@@ -62,6 +63,7 @@ impl Shared {
             received: AtomicU64::new(0),
             speed: AtomicU64::new(0),
             history: Mutex::new(VecDeque::with_capacity(120)),
+            transfer: Mutex::new(Vec::new()),
             single: AtomicBool::new(false),
             stream_done: AtomicU64::new(0),
             retries: AtomicU32::new(0),
@@ -223,6 +225,37 @@ struct Ctx {
 }
 
 impl Ctx {
+    // Keep a bounded timeline even for multi-hour downloads. Sample off
+    // the hot path, and halve the resolution as the timeline grows.
+    async fn sample_transfer(&self, base: u64, initial_rx: u64) {
+        let started = Instant::now();
+        let mut period = Duration::from_millis(150);
+        *self.sh.transfer.lock() = vec![[0, base, base]];
+        loop {
+            let last = tokio::select! {
+                _ = self.finished.cancelled() => true,
+                _ = tokio::time::sleep(period) => false,
+            };
+            let written = self.sh.table.lock().as_ref().map(Table::downloaded)
+                .unwrap_or_else(|| self.sh.stream_done.load(Ordering::Relaxed));
+            let received = self.sh.received.load(Ordering::Relaxed).saturating_sub(initial_rx);
+            let mut points = self.sh.transfer.lock();
+            if points.len() >= 129 {
+                for i in 1..=64 { points[i] = points[i * 2]; }
+                points.truncate(65);
+                period *= 2;
+            }
+            let ms = started.elapsed().as_millis() as u64;
+            let sample = [ms, base.saturating_add(received), written];
+            if let Some(prev) = points.last_mut() && prev[0] == ms {
+                *prev = sample;
+            } else {
+                points.push(sample);
+            }
+            if last { break; }
+        }
+    }
+
     fn headers(&self) -> reqwest::header::HeaderMap {
         self.headers.clone()
     }
@@ -506,7 +539,11 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
         Ok::<_, DlError>(size)
     };
     // Join even on pause/remove so no background sync outlives the file.
-    let (result, writeback) = tokio::join!(transfer, ctx.writeback(sync_handle));
+    let base = info.size.unwrap_or_default().saturating_sub(need);
+    let initial_rx = sh.received.load(Ordering::Relaxed);
+    let (result, writeback, _) = tokio::join!(
+        transfer, ctx.writeback(sync_handle), ctx.sample_transfer(base, initial_rx)
+    );
     writeback?;
     let size = result?;
     if settings.sync_on_complete {

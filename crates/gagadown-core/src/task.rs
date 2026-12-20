@@ -92,6 +92,11 @@ pub struct TaskRecord {
     #[serde(default)]
     pub route_latency_ms: Option<u64>,
     pub elapsed_secs: f64,
+    /// [milliseconds, received bytes, written bytes] for the latest transfer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfer: Vec<[u64; 3]>,
+    #[serde(default)]
+    pub splits: u64,
     pub source: String,
     pub log: Vec<LogLine>,
 }
@@ -168,6 +173,7 @@ pub struct TaskView {
     pub segments: Vec<SegView>,
     pub splits: u64,
     pub history: Vec<f32>,
+    pub transfer: Vec<[u64; 3]>,
     pub route: Option<String>,
     pub route_latency_ms: Option<u64>,
     pub created_at: u64,
@@ -176,6 +182,7 @@ pub struct TaskView {
     pub file_missing: bool,
     pub ranges: bool,
     pub avg_speed: f64,
+    pub elapsed_secs: f64,
     pub log: Vec<LogLine>,
 }
 

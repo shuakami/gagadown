@@ -14,7 +14,7 @@
   .item { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 14px; border-bottom: 1px solid var(--line); }
   .item.click { cursor: pointer; }
   .item.click:hover { background: var(--hover); }
-  .item svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .item svg { width: 16px; height: 16px; flex: none; }
   .item span { flex: 1; }
   .item .val { flex: none; color: var(--weak); font-size: 12px; }
   .switch { position: relative; width: 30px; height: 17px; border-radius: 9px; background: var(--off); transition: background .15s; flex: none; }
@@ -64,7 +64,7 @@
 </section>
 <section id="controls" hidden>
 <div class="item click" id="toggleRow">
-  <svg viewBox="0 0 24 24"><path d="M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 19.5h14"/></svg>
+  <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><title>Download (outline)</title><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><g><path d="M3.25 14.25L3.25 17.75A3 3 0 0 0 6.25 20.75L17.75 20.75A3 3 0 0 0 20.75 17.75L20.75 14.25"/></g><g><path d="M12 3.25L12 15.25M7.5 10.75L11.58 14.83A0.6 0.6 0 0 0 12.42 14.83L16.5 10.75"/></g></g></svg>
   <span>接管浏览器下载</span><div id="toggle" class="switch"></div>
 </div>
 <button class="stop" id="disable">关闭并撤销网站访问权限</button>

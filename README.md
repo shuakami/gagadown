@@ -1,40 +1,32 @@
-[![][image-banner]][releases-link]
+<div align="center">
 
-GaGaDown 是一个专为速度设计、UI 美观的桌面下载器，原生支持 Windows 与 Linux。
+# GaGaDown
 
-它通过专门的动态分段与多线程算法接管浏览器下载任务。自动测速，自动换线，自动接管慢速任务。
+适用于 Windows 和 Linux 的桌面下载器
 
-<a href="https://github.com/shuakami/gagadown/releases/latest/download/GagaDown-windows-setup.exe"><img src="docs/download-windows.svg" alt="Download for Windows" /></a>
-<a href="https://github.com/shuakami/gagadown/releases/latest/download/GagaDown-linux-x86_64.tar.gz"><img src="docs/download-linux.svg" alt="Download for Linux" /></a>
+**[下载最新版][get]**　　[浏览器插件](#浏览器插件)　　[反馈问题][issues]　　[隐私政策](docs/privacy-policy.md)
 
-**[下载][releases-link]** **[反馈问题][issues-link]** **[隐私政策][privacy-link]**
+[![GaGaDown 下载列表、实时速度曲线与任务详情](docs/images/banner.png)][get]
 
-[![][github-release-shield]][releases-link]
-[![][github-downloads-shield]][releases-link]
-[![][github-stars-shield]][stars-link]
-[![][github-license-shield]][license-link]
+</div>
 
-## 特性
+复制一个链接，或把多条链接一起粘贴到主窗口。下载开始后，可以收起窗口，在小窗里看进度、暂停或继续。
 
-- **专研分段与多线程算法**：将文件动态切分，多线程并发下载。先下完的线程会自动接管最慢的分段，解决最后 1% 卡死的问题。
-- **跨平台**：提供 Windows 与 Linux（X11 / Wayland）原生支持。
-- **智能线路竞速**：直连、系统代理、本地代理并发测速。哪条线路快就用哪条，并自动记忆域名的最佳策略。
-- **连接数自适应**：边下边测速。速度能涨就增加并发，遇到限流自动退让，下次下载直接复用最佳配置。
-- **可靠续传**：基于实际落盘进度与 `If-Range` 校验。服务端文件若发生变化会自动重新下载，确保文件完整。
-- **精准接管**：探测到网页、登录鉴权或错误码时，自动将任务交还给浏览器，不盲目下载。
-- **浏览器扩展**：Chrome 可从网上应用店安装，Edge 提供内置插件。GaGaDown 未启动时，浏览器原生下载照常工作。
-- **安静运行**：Windows 与支持 StatusNotifier 托盘的 Linux 桌面可将主窗口收到托盘。开机静默启动和下载完成通知目前仅支持 Windows。
-- **界面锐利**：Windows 使用 GPUI 的 DirectWrite 字体渲染和系统 DPI 缩放。
+## 安装
 
-## 快速开始
+在 [最新版本的 Assets 列表][get] 中选择与你的系统对应的文件。下表中的 `*` 代表版本号。
 
-### Windows
+| 平台 | 下载文件 | 使用方式 |
+| --- | --- | --- |
+| Windows | `GagaDown-Setup-*.exe` | 运行安装程序 |
+| Windows 便携版 | `GagaDown-*-portable.exe` | 直接运行 |
+| Linux x86_64 | `GagaDown-*-linux-x86_64.tar.gz` | 解压后运行 `GagaDown` |
+| Flatpak 预览版 | `GagaDown-*-linux-x86_64.flatpak` | 按下方说明安装 |
 
-1. 从 [Releases][releases-link] 下载 `GagaDown-Setup-x.y.z.exe` 并安装。也提供免安装的 `portable` 便携版。
-2. 打开 GaGaDown，在「浏览器插件」页按步骤将插件安装至 Chrome 或 Edge。
-3. 在浏览器中正常点击下载即可。
+<details>
+<summary>Linux 启动命令与显示设置</summary>
 
-### Linux
+需要支持 Vulkan 或 OpenGL 的显卡驱动。默认使用 X11 或 XWayland，可在设置中切换到原生 Wayland。
 
 ```bash
 tar xzf GagaDown-*-linux-x86_64.tar.gz
@@ -42,33 +34,53 @@ cd GagaDown-*-linux-x86_64
 ./GagaDown
 ```
 
-需要 Vulkan 或 OpenGL 显卡驱动，X11 和 Wayland 均可运行。
-
-### Flatpak
-
-Flatpak 支持目前为预览。安装 `flatpak-builder` 后，可在仓库根目录从 manifest 构建并安装到当前用户：
+若选择 Flatpak 包，请在下载目录运行以下命令。应用默认可访问系统下载目录，其他目录可通过系统文件选择器授权。
 
 ```bash
-flatpak-builder --user --install-deps-from=flathub --install --force-clean \
-  target/flatpak-build packaging/flatpak/io.github.shuakami.GaGaDown.yml
+flatpak install --user ./GagaDown-*-linux-x86_64.flatpak
 flatpak run io.github.shuakami.GaGaDown
 ```
 
-上述命令需要已配置名为 `flathub` 的远程源以安装构建依赖。当前 manifest 使用 Freedesktop `25.08` 和本地检出目录，修改 Rust 依赖后需要根据 `Cargo.lock` 重新生成 `cargo-sources.json`。
+</details>
 
-Flatpak 默认可访问系统下载目录，其他目录可通过系统文件选择器授权。打开扩展商店会交给系统默认浏览器。默认优先使用 X11，可在设置中切换到原生 Wayland。
+## 下载与文件管理
 
-### 浏览器插件
+- **分段下载**　服务器支持范围请求时，GaGaDown 会按实测速度调整连接数，空闲连接可以分担还没下完的慢速分段。
+- **线路选择**　在可用的直连和代理线路之间测速，记住不同站点的表现。续传时按已写入磁盘的进度恢复，并用 `If-Range` 校验可用的资源标识。
+- **任务详情**　选中文件，查看接收量、写入量、平均速度、服务器和保存位置。下载失败时，可以重试或展开诊断详情并复制报告。
+- **拖出文件**　在 Windows 上可将下载完成的文件直接拖到资源管理器。按住 Ctrl 复制，按住 Shift 移动。
 
-**Chrome**：在 GaGaDown 的「浏览器插件」页选择 Google Chrome，点击「打开商店」，从 [Chrome 网上应用店][chrome-extension-link] 添加 GaGaDown，无需开启开发者模式。
+<details>
+<summary>查看主窗口、下载小窗和首次启动界面</summary>
 
-**Edge**：暂时使用手动安装。在 GaGaDown 的「浏览器插件」页选择 Microsoft Edge，点击「安装插件」。在浏览器地址栏打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」，选择 GaGaDown 数据目录下的 `extension` 文件夹。插件页可复制该路径。
+![下载列表与任务详情](docs/images/main-window.png)
 
-安装后，在 GaGaDown 的插件页复制「本机 API 配对码」，打开浏览器的 GaGaDown 扩展弹窗，粘贴并点击「保存配对码」。配对成功后，先按提示单独授权浏览器权限，再阅读数据处理说明、勾选同意并点击「同意并启用」。若浏览器在授权期间关闭扩展面板，重新打开后会从权限授权后的步骤继续；未同意前不会接管下载。
+![下载进度小窗](docs/images/progress-popup.png)
 
-如果之前通过开发者模式安装过 Chrome 插件，请先停用或移除旧的未打包版本，再安装商店版本并重新配对，避免两份插件同时接管下载。商店版本后续由 Chrome 自动更新。
+![首次启动时的链接输入框](docs/images/welcome.png)
 
-### 命令行
+</details>
+
+## 浏览器插件
+
+打开桌面端的「浏览器插件」页，选择你的浏览器。未启用插件时，仍可直接粘贴链接下载。
+
+**Chrome**　从 [Chrome 网上应用店][chrome] 添加 GaGaDown。如果安装过手动加载的版本，请先停用旧版，避免两份插件同时接管下载。
+
+**Edge**　点击「安装插件」，在 `edge://extensions` 打开「开发人员模式」。回到桌面端点击「打开插件文件夹」复制路径，再在 Edge 里选择「加载解压缩的扩展」，粘贴路径并选定文件夹。
+
+1. 在桌面端点击「复制配对码」，只将它粘贴到 GaGaDown 扩展弹窗中。
+2. 点击「保存配对码」，按提示授权浏览器权限。如果弹窗自动关闭，重新打开即可继续。
+3. 阅读数据处理说明，确认同意后点击「同意并启用」。桌面端未运行时，浏览器会继续处理下载。
+
+<details>
+<summary>查看插件安装页</summary>
+
+![浏览器选择、配对和安装步骤](docs/images/browser-extension.png)
+
+</details>
+
+## 命令行与开发
 
 ```bash
 gagadown-cli get <URL> [--dir DIR] [--max-connections N] [--proxy URL] [--direct-only] [--sha256 HEX]
@@ -76,7 +88,8 @@ gagadown-cli serve
 gagadown-cli proxies
 ```
 
-## 从源码构建
+<details>
+<summary>从源码构建</summary>
 
 GPUI 0.3.0 需要 Rust 1.100 或更新版本。Flatpak 构建使用清单中固定的 Rust 1.100.0。
 
@@ -96,17 +109,20 @@ bash tools/package.sh
 | `crates/gagadown-cli` | 命令行 |
 | `extension` | 浏览器插件（Chrome / Edge，MV3） |
 
-推送到 `main` 后，GitHub Actions 会自动更新版本号、打 tag，并编译发布 Windows 与 Linux 的 Release。
+本地构建 Flatpak 需要 `flatpak-builder` 和名为 `flathub` 的远程源。修改 Rust 依赖后，请根据 `Cargo.lock` 重新生成 `packaging/flatpak/cargo-sources.json`。
 
-## 许可证
+```bash
+flatpak-builder --user --install-deps-from=flathub --install --force-clean \
+  target/flatpak-build packaging/flatpak/io.github.shuakami.GaGaDown.yml
+flatpak run io.github.shuakami.GaGaDown
+```
 
-[GPL-3.0][license-link]
+</details>
 
-## Known issue
+<details>
+<summary>排查窗口或托盘问题</summary>
 
-Linux 默认优先使用 X11/XWayland。调试原生 Wayland 可用 `GAGADOWN_FORCE_WAYLAND=1`。关闭到托盘时 GPUI 销毁主窗口，保留下载引擎和事件循环。
-
-诊断默认关闭。使用包含诊断代码的构建复现时，先正常退出已有实例，再按需开启。日志与普通应用输出分离，写入数据目录的 `ui-debug.log`；每次启用时会重新创建该日志文件：
+先退出已有实例，再设置 `GAGADOWN_UI_TRACE=1` 启动。每次启用都会重建 `ui-debug.log`，请先保存需要的旧日志。复现时记下操作和时间点，方便对照窗口创建和渲染记录。
 
 ```bash
 # Flatpak
@@ -117,18 +133,12 @@ GAGADOWN_UI_TRACE=1 ./target/release/GagaDown
 # 本地日志位于 $XDG_DATA_HOME/gagadown/ui-debug.log（通常为 ~/.local/share/gagadown/ui-debug.log）
 ```
 
-抓取一段从主窗口在前台到切换工作区或退到托盘、随后小窗卡顿的日志，并记下触发时刻。诊断记录 GPUI 窗口创建错误和主界面、弹窗的渲染时间点及任务数量；日志异步写盘，避免文件 I/O 阻塞 UI 事件线程。不记录下载 URL 或文件名。
+</details>
 
-<!-- LINK GROUP -->
+## 许可
 
-[image-banner]: docs/images/banner.png
-[releases-link]: https://github.com/shuakami/gagadown/releases
-[issues-link]: https://github.com/shuakami/gagadown/issues
-[privacy-link]: docs/privacy-policy.md
-[chrome-extension-link]: https://chromewebstore.google.com/detail/dchaceihdgmmblaalchfafmnalhjpiip
-[stars-link]: https://github.com/shuakami/gagadown/stargazers
-[license-link]: LICENSE
-[github-release-shield]: https://img.shields.io/github/v/release/shuakami/gagadown?color=317cfe&labelColor=black&logo=github&style=flat-square
-[github-downloads-shield]: https://img.shields.io/github/downloads/shuakami/gagadown/total?color=317cfe&labelColor=black&style=flat-square
-[github-stars-shield]: https://img.shields.io/github/stars/shuakami/gagadown?color=317cfe&labelColor=black&style=flat-square
-[github-license-shield]: https://img.shields.io/badge/license-GPL--3.0-317cfe?labelColor=black&style=flat-square
+项目代码采用 [GPL-3.0](LICENSE)。字体与图标的许可见 [Inter](assets/Inter-OFL.txt)、[Jiggicons](assets/icons/jiggicons/LICENSE.md)、[Wonder Icons](assets/icons/wonder/LICENSE.md) 和 [flag-icons](assets/flags/LICENSE)。
+
+[get]: https://github.com/shuakami/gagadown/releases/latest
+[issues]: https://github.com/shuakami/gagadown/issues
+[chrome]: https://chromewebstore.google.com/detail/dchaceihdgmmblaalchfafmnalhjpiip

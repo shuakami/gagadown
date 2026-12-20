@@ -157,7 +157,8 @@ fn en(zh: &'static str) -> &'static str {
         // engine.rs — notices, log lines and errors
         "下载完成 {0}" => "Download complete: {0}",
         "失败: {0}" => "Failed: {0}",
-        "下载失败 {0}: {1}" => "Download failed {0}: {1}",
+        "下载失败 {0}" => "Download failed  {0}",
+        "删除失败" => "Could not delete file",
         "GaGaDown 已在运行：{0}" => "GaGaDown is already running: {0}",
         "无法安全访问系统密钥环，GaGaDown 未读取任务记录：{0}" => "Could not access the system keyring securely; GaGaDown did not read task records: {0}",
         "无法创建浏览器插件配对密钥：{0}" => "Could not create the browser extension pairing key: {0}",

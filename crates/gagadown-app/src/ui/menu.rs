@@ -126,7 +126,7 @@ impl MenuStyle {
             .mx(px(7.))
             .my(px((SEPARATOR - 1.) / 2.))
             .h(px(1.))
-            .bg(rgba(if self.dark { 0xffffff15 } else { 0x00000014 }))
+            .bg(rgba(if self.dark { 0xffffff0c } else { 0x0000000a }))
     }
     pub(crate) fn item(
         self,

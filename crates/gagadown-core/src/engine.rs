@@ -97,6 +97,7 @@ impl TaskEntry {
 pub struct Notice {
     pub at: u64,
     pub text: String,
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -196,9 +197,9 @@ impl Inner {
         v
     }
 
-    fn notify(&self, text: impl Into<String>) {
+    fn notify(&self, text: impl Into<String>, error: Option<String>) {
         let mut n = self.notices.lock();
-        n.push_back(Notice { at: now_secs(), text: text.into() });
+        n.push_back(Notice { at: now_secs(), text: text.into(), error });
         while n.len() > 20 {
             n.pop_front();
         }
@@ -212,11 +213,13 @@ impl Inner {
         let reason = sh.stop.load(Ordering::Relaxed);
         let live = {
             let t = sh.table.lock();
-            t.as_ref().map(|t| (t.remaining(), t.downloaded()))
+            t.as_ref().map(|t| (t.remaining(), t.downloaded(), t.splits))
         };
         let mut r = entry.rec.lock();
         r.elapsed_secs += started.elapsed().as_secs_f64();
-        if let Some((rem, done)) = &live {
+        r.transfer = std::mem::take(&mut *sh.transfer.lock());
+        if let Some((rem, done, splits)) = &live {
+            r.splits = *splits;
             if r.ranges && !sh.single.load(Ordering::Relaxed) {
                 r.remaining = Some(rem.clone());
             } else {
@@ -236,7 +239,7 @@ impl Inner {
                 r.next_retry_at = None;
                 let name = r.filename.clone();
                 drop(r);
-                self.notify(trf("下载完成 {0}", &[&name]));
+                self.notify(trf("下载完成 {0}", &[&name]), None);
             }
             Err(e) if e.kind == ErrorKind::Cancelled || reason != StopReason::None as u8 => {
                 r.status = if reason == StopReason::Shutdown as u8 { Status::Queued } else { Status::Paused };
@@ -256,7 +259,7 @@ impl Inner {
                 r.log.push(LogLine { at: now_secs(), text: line });
                 let name = r.filename.clone();
                 drop(r);
-                self.notify(trf("下载失败 {0}: {1}", &[&name, &reason]));
+                self.notify(trf("下载失败 {0}", &[&name]), Some(reason));
             }
         }
         *entry.run.lock() = None;
@@ -716,6 +719,8 @@ impl Engine {
             route: probe.map(|p| p.route.clone()),
             route_latency_ms: probe.map(|p| p.latency_ms),
             elapsed_secs: 0.0,
+            transfer: Vec::new(),
+            splits: 0,
             source: req.source.unwrap_or_else(|| "manual".into()),
             log: Vec::new(),
         })
@@ -914,6 +919,8 @@ impl Engine {
             r.error = None;
             r.finished_at = None;
             r.elapsed_secs = 0.0;
+            r.transfer.clear();
+            r.splits = 0;
         });
         drop(_operation);
         self.schedule();
@@ -939,7 +946,7 @@ impl Engine {
             // Never detach a run and then unlink its open file. Preallocation
             // and blocking writes must finish before Windows can reclaim it.
             if tokio::time::timeout(Duration::from_secs(10), &mut j).await.is_err() {
-                self.inner.notify(tr("正在等待磁盘操作结束，结束后将自动继续；无需再次点击"));
+                self.inner.notify(tr("正在等待磁盘操作结束，结束后将自动继续；无需再次点击"), None);
                 let _ = j.await;
             }
         }
@@ -1009,7 +1016,7 @@ impl Engine {
     async fn remove_detached(&self, t: Arc<TaskEntry>, slot: usize, mode: RemoveMode) -> Result<Option<DeletedRecord>, ()> {
         let reattach = |why: String| {
             t.log(trf("删除失败，已恢复任务以便重试: {0}", &[&why]));
-            self.inner.notify(trf("删除失败: {0}", &[&why]));
+            self.inner.notify(tr("删除失败"), Some(why.to_string()));
             let mut tasks = self.inner.tasks.write();
             self.inner.removing.lock().remove(&t.rec.lock().id);
             let i = slot.min(tasks.len());
@@ -1107,7 +1114,7 @@ impl Engine {
                     RemoveMode::KeepFiles => continue,
                 };
                 if let Err(error) = result {
-                    self.inner.notify(trf("删除失败: {0}", &[&error]));
+                    self.inner.notify(tr("删除失败"), Some(error.to_string()));
                     return;
                 }
             }
@@ -1361,7 +1368,9 @@ fn record_view(r: &TaskRecord, seg_detail: usize) -> TaskView {
         id: r.id,
         filename: if r.filename.is_empty() { r.spec.url.clone() } else { r.filename.clone() },
         url: r.spec.url.clone(),
-        host: r.spec.host(),
+        // The server after redirects may differ from the original link we copy.
+        host: r.final_url.as_deref().and_then(|url| reqwest::Url::parse(url).ok())
+            .and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_else(|| r.spec.host()),
         dir: r.dir.clone(),
         path: r.path.clone(),
         size: r.size,
@@ -1374,7 +1383,8 @@ fn record_view(r: &TaskRecord, seg_detail: usize) -> TaskView {
         connections: 0,
         target: 0,
         segments: Vec::new(),
-        splits: 0,
+        splits: r.splits,
+        transfer: r.transfer.clone(),
         history: Vec::new(),
         route: r.route.clone(),
         route_latency_ms: r.route_latency_ms,
@@ -1384,6 +1394,7 @@ fn record_view(r: &TaskRecord, seg_detail: usize) -> TaskView {
         file_missing: false,
         ranges: r.ranges,
         avg_speed: if r.elapsed_secs > 0.5 { r.downloaded as f64 / r.elapsed_secs } else { 0.0 },
+        elapsed_secs: r.elapsed_secs,
         log: r.log.clone(),
     };
     if let (Some(rem), Some(size)) = (&r.remaining, r.size) {
@@ -1416,6 +1427,7 @@ pub(crate) fn view_of(t: &Arc<TaskEntry>, seg_detail: usize, check_path: bool) -
         v.connections = sh.active.load(Ordering::Relaxed);
         v.target = sh.target.load(Ordering::Relaxed);
         v.history = sh.history.lock().iter().copied().collect();
+        if seg_detail > 0 { v.transfer = sh.transfer.lock().clone(); }
         if let Some(rt) = sh.route.read().as_ref() {
             v.route = Some(rt.name.clone());
         }
