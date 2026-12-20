@@ -15,11 +15,19 @@ impl Desktop {
     fn dispatch_shell(&self, path: &Path, action: fn(&Path) -> io::Result<()>) {
         let target = path.to_owned();
         let tx = self.tx.clone();
-        self.rt.spawn_blocking(move || {
+        let job = move || {
             if let Err(error) = action(&target) {
                 let _ = tx.try_send(Signal::OpenFailed(error));
             }
-        });
+        };
+        #[cfg(windows)]
+        if let Some(worker) = self.shell_worker.as_ref() {
+            if let Err(job) = worker.submit(Box::new(job)) {
+                self.rt.spawn_blocking(job);
+            }
+            return;
+        }
+        self.rt.spawn_blocking(job);
     }
 }
 
@@ -42,8 +50,7 @@ fn shell_action(path: &Path, select: bool) -> io::Result<()> {
     };
 
     let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // The blocking worker has no message loop. Wait for the shell to dispatch
-    // the request before tearing down COM, not for the player to exit.
+    // Wait for dispatch even on fallback threads without a message loop.
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,

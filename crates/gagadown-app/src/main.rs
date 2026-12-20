@@ -459,6 +459,8 @@ fn unpack_extension(data: &Path) -> std::io::Result<std::path::PathBuf> {
 }
 
 mod shell;
+#[cfg(windows)]
+mod shell_worker;
 
 fn frac(v: &TaskView) -> f32 {
     match (v.status, v.size) {
@@ -585,6 +587,8 @@ struct Desktop {
     task_menu: Option<ui::TaskMenu>,
     #[cfg(windows)]
     file_icons: file_icons::FileIcons,
+    #[cfg(windows)]
+    shell_worker: std::cell::LazyCell<Option<shell_worker::Worker>>,
     toasts: Vec<(u64, Instant, String, bool)>,
     toast_seq: u64,
     toast_scheduled: u64,
@@ -671,6 +675,8 @@ impl Desktop {
             task_menu: None,
             #[cfg(windows)]
             file_icons: Default::default(),
+            #[cfg(windows)]
+            shell_worker: std::cell::LazyCell::new(shell_worker::Worker::new),
             toasts: Vec::new(),
             toast_seq: 0,
             toast_scheduled: 0,
