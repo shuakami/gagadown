@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const N: usize = 3 << 20;
-const CUT: usize = (3 << 20) / 2 + 12345;
+// Drop after two full write buffers and a partial one.
+const N: usize = 10 << 20;
+const CUT: usize = (8 << 20) + 12345;
 
 fn body() -> Vec<u8> {
     (0..N).map(|i| (i % 251) as u8).collect()
@@ -31,6 +32,7 @@ async fn serve(mut s: tokio::net::TcpStream, data: Arc<Vec<u8>>, full: Arc<Atomi
         }
         Some(r) => {
             let from: usize = r.trim_end_matches('-').parse().unwrap();
+            assert_eq!(from, CUT);
             assert!(req.contains("if-range: \"v1\""));
             let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{N}\r\n{common}\r\n", N - from, N - 1);
             let _ = s.write_all(head.as_bytes()).await;

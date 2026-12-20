@@ -665,8 +665,8 @@ impl Engine {
 
     pub async fn probe(&self, spec: &RequestSpec) -> DlResult<ProbeInfo> {
         let ua = self.inner.settings.read().user_agent.clone();
-        let (r, info) = self.inner.routes.resolve(spec, &spec.url, &ua, None).await?;
-        self.inner.routes.stash(&spec.url, &r.name, &info);
+        let (r, info, response) = self.inner.routes.resolve_stream(spec, &spec.url, &ua, None).await?;
+        self.inner.routes.stash(spec, &ua, &r, &info, response);
         Ok(info)
     }
 

@@ -3,7 +3,7 @@
 use crate::config::{ProxyMode, ProxySettings};
 use crate::error::{DlError, DlResult, ErrorKind};
 use crate::lang::{tr, trf};
-use crate::probe::{probe, ProbeInfo};
+use crate::probe::{probe_stream, ProbeInfo};
 use crate::request::RequestSpec;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::{Mutex, RwLock};
@@ -65,13 +65,21 @@ pub struct HostStat {
     pub best_speed: f64,
 }
 
+struct CachedProbe {
+    route: std::sync::Weak<Route>,
+    headers: reqwest::header::HeaderMap,
+    info: ProbeInfo,
+    response: Option<reqwest::Response>,
+    expires: Instant,
+}
+
 pub struct RouteManager {
     settings: RwLock<ProxySettings>,
     routes: RwLock<Vec<Arc<Route>>>,
     detected: RwLock<Vec<String>>,
     cache: Mutex<HashMap<String, (String, Instant)>>,
     pub hosts: Mutex<HashMap<String, HostStat>>,
-    probes: Mutex<HashMap<String, (String, ProbeInfo, Instant)>>,
+    probes: Arc<Mutex<HashMap<String, CachedProbe>>>,
 }
 
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -95,7 +103,7 @@ impl RouteManager {
             detected: RwLock::new(Vec::new()),
             cache: Mutex::new(HashMap::new()),
             hosts: Mutex::new(HashMap::new()),
-            probes: Mutex::new(HashMap::new()),
+            probes: Default::default(),
         };
         m.rebuild()?;
         Ok(m)
@@ -216,11 +224,37 @@ impl RouteManager {
         self.cache.lock().insert(host.to_string(), (route.to_string(), Instant::now()));
     }
 
-    /// Keep a fresh probe so the download that follows skips a second round trip.
-    pub fn stash(&self, url: &str, route: &str, info: &ProbeInfo) {
-        let mut p = self.probes.lock();
-        p.retain(|_, v| v.2.elapsed() < Duration::from_secs(30));
-        p.insert(url.to_string(), (route.to_string(), info.clone(), Instant::now()));
+    /// One-use handoff from browser admission to a task. Bound the number
+    /// of open streams and drop them promptly even if the task never starts.
+    pub(crate) fn stash(
+        &self, spec: &RequestSpec, ua: &str, route: &Arc<Route>, info: &ProbeInfo,
+        response: Option<reqwest::Response>,
+    ) {
+        let ttl = if response.is_some() { 2 } else { 20 };
+        let expires = Instant::now() + Duration::from_secs(ttl);
+        let mut probes = self.probes.lock();
+        if probes.len() >= 128 || (response.is_some() && probes.values().filter(|v| v.response.is_some()).count() >= 16) {
+            return;
+        }
+        probes.insert(spec.url.clone(), CachedProbe {
+            route: Arc::downgrade(route),
+            headers: spec.header_map(ua),
+            info: info.clone(),
+            response,
+            expires,
+        });
+        drop(probes);
+        let cache = Arc::downgrade(&self.probes);
+        let url = spec.url.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(expires.into()).await;
+            if let Some(cache) = cache.upgrade() {
+                let mut probes = cache.lock();
+                if probes.get(&url).is_some_and(|p| p.expires <= expires) {
+                    probes.remove(&url);
+                }
+            }
+        });
     }
 
     pub fn forget(&self, host: &str) {
@@ -230,14 +264,23 @@ impl RouteManager {
     /// Find a working route for `url` and probe it. Routes race with staggered starts; the
     /// first success wins, a fast failure immediately releases the next candidate.
     pub async fn resolve(&self, spec: &RequestSpec, url: &str, ua: &str, exclude: Option<&str>) -> DlResult<(Arc<Route>, ProbeInfo)> {
+        let (route, info, _) = self.resolve_stream(spec, url, ua, exclude).await?;
+        Ok((route, info))
+    }
+
+    pub(crate) async fn resolve_stream(
+        &self, spec: &RequestSpec, url: &str, ua: &str, exclude: Option<&str>,
+    ) -> DlResult<(Arc<Route>, ProbeInfo, Option<reqwest::Response>)> {
         let timeout = Duration::from_secs(20);
         if exclude.is_none() {
-            let hit = self.probes.lock().remove(url).filter(|v| v.2.elapsed() < Duration::from_secs(20));
-            if let Some((name, info, _)) = hit {
-                let r = self.ordered(None).into_iter().find(|r| r.name == name);
-                if let Some(r) = r {
-                    return Ok((r, info));
-                }
+            let hit = self.probes.lock().remove(url);
+            if let Some(p) = hit
+                && p.expires > Instant::now()
+                && p.headers == spec.header_map(ua)
+                && let Some(route) = p.route.upgrade()
+                && self.ordered(None).iter().any(|r| Arc::ptr_eq(r, &route))
+            {
+                return Ok((route, p.info, p.response));
             }
         }
         let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(|s| s.to_string())).unwrap_or_default();
@@ -259,7 +302,7 @@ impl RouteManager {
         let mut errors: Vec<(String, DlError)> = Vec::new();
         let launch = |r: Arc<Route>| {
             async move {
-                let res = probe(&r.client, spec, url, ua, timeout).await;
+                let res = probe_stream(&r.client, spec, url, ua, timeout).await;
                 (r, res)
             }
         };
@@ -273,10 +316,10 @@ impl RouteManager {
             tokio::select! {
                 Some((r, res)) = pending.next(), if !pending.is_empty() => {
                     match res {
-                        Ok(mut info) => {
+                        Ok((mut info, response)) => {
                             info.route = r.name.clone();
                             self.remember(&host, &r.name);
-                            return Ok((r, info));
+                            return Ok((r, info, response));
                         }
                         Err(e) => {
                             tracing::debug!("route {} failed: {e}", r.name);

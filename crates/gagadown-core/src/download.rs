@@ -137,14 +137,6 @@ fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn write_at(f: &Arc<File>, buf: Vec<u8>, off: u64) -> DlResult<Vec<u8>> {
-    let f = f.clone();
-    tokio::task::spawn_blocking(move || write_all_at(&f, &buf, off).map(|_| buf))
-        .await
-        .map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))?
-        .map_err(|e| DlError::from_io(&e))
-}
-
 static CACHE_DIR: parking_lot::RwLock<Option<PathBuf>> = parking_lot::RwLock::new(None);
 
 pub fn set_cache_dir(d: Option<PathBuf>) {
@@ -239,6 +231,14 @@ impl Ctx {
         self.entry.log(s);
     }
 
+    async fn allow_chunk(&self, len: usize) -> bool {
+        if self.inner.limiter.rate() == 0 { return true; }
+        tokio::select! {
+            _ = self.sh.cancel.cancelled() => false,
+            _ = self.inner.limiter.acquire(len) => true,
+        }
+    }
+
     fn flush_at(&self) -> usize {
         ((32 << 20) / self.sh.target.load(Ordering::Relaxed).max(1)).clamp(512 << 10, FLUSH_AT).next_power_of_two()
     }
@@ -320,8 +320,8 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
     let spec = rec.spec.clone();
     let ua = settings.user_agent.clone();
 
-    let (route, info) = tokio::select! {
-        r = inner.routes.resolve(&spec, &spec.url, &ua, None) => r?,
+    let (route, info, response) = tokio::select! {
+        r = inner.routes.resolve_stream(&spec, &spec.url, &ua, None) => r?,
         _ = sh.cancel.cancelled() => return Err(DlError::cancelled()),
     };
     *sh.route.write() = Some(route.clone());
@@ -499,7 +499,7 @@ async fn run_once(inner: &Arc<Inner>, entry: &Arc<TaskEntry>, sh: &Arc<Shared>, 
             if info.size.is_some() {
                 *sh.table.lock() = Some(Table::fresh(info.size.unwrap(), 1, u64::MAX / 4));
             }
-            single_stream(ctx.clone(), info.size).await?
+            single_stream(ctx.clone(), info.size, response).await?
         };
 
         sh.set_phase(Phase::Finalizing);
@@ -921,7 +921,12 @@ async fn join_write(handle: WriteHandle) -> DlResult<Vec<u8>> {
 fn start_write(file: Arc<File>, sh: Arc<Shared>, idx: usize, off: u64, data: Vec<u8>) -> WriteHandle {
     tokio::task::spawn_blocking(move || {
         write_all_at(&file, &data, off).map_err(|e| DlError::from_io(&e))?;
+        let single = sh.single.load(Ordering::Relaxed);
+        if single {
+            sh.stream_done.store(off + data.len() as u64, Ordering::Relaxed);
+        }
         if let Some(t) = sh.table.lock().as_mut() {
+            if single { t.reserve(idx, data.len()); }
             t.commit(idx, data.len() as u64);
         }
         Ok(data)
@@ -978,6 +983,23 @@ async fn flush_all(
     if let Some(handle) = pending.take() {
         *buf = join_write(handle).await?;
         buf.clear();
+    }
+    Ok(())
+}
+
+// Keep writes aligned even when a network chunk crosses a buffer boundary.
+async fn buffer_chunk(
+    ctx: &Ctx, idx: usize, buf: &mut Vec<u8>, pending: &mut PendingWrite,
+    off: &mut u64, end: u64, flush_at: usize, mut data: &[u8],
+) -> DlResult<()> {
+    while !data.is_empty() {
+        let n = (flush_at - buf.len()).min(data.len());
+        buf.extend_from_slice(&data[..n]);
+        data = &data[n..];
+        if buf.len() == flush_at {
+            flush_bg(ctx, idx, buf, pending, off).await?;
+            buf.reserve(end.saturating_sub(*off).min(flush_at as u64) as usize);
+        }
     }
     Ok(())
 }
@@ -1064,23 +1086,16 @@ async fn segment(ctx: &Ctx, idx: usize, wid: u32, buf: &mut Vec<u8>) -> DlResult
                 return Err(DlError::new(ErrorKind::Timeout, tr("读取超时")));
             }
         };
-        ctx.inner.limiter.acquire(chunk.len()).await;
+        if !ctx.allow_chunk(chunk.len()).await {
+            flush_all(ctx, idx, buf, &mut pending, &mut off).await?;
+            return Err(DlError::cancelled());
+        }
         let r = {
             let mut g = sh.table.lock();
             g.as_mut().unwrap().reserve(idx, chunk.len())
         };
         sh.received.fetch_add(r.take as u64, Ordering::Relaxed);
-        // Keep writes aligned instead of overshooting by a network chunk.
-        let mut data = &chunk[..r.take];
-        while !data.is_empty() {
-            let n = (flush_at - buf.len()).min(data.len());
-            buf.extend_from_slice(&data[..n]);
-            data = &data[n..];
-            if buf.len() == flush_at {
-                flush_bg(ctx, idx, buf, &mut pending, &mut off).await?;
-                buf.reserve(req_end.saturating_sub(off).min(flush_at as u64) as usize);
-            }
-        }
+        buffer_chunk(ctx, idx, buf, &mut pending, &mut off, req_end, flush_at, &chunk[..r.take]).await?;
         if r.complete || r.abort {
             flush_all(ctx, idx, buf, &mut pending, &mut off).await?;
             return Ok(());
@@ -1088,32 +1103,47 @@ async fn segment(ctx: &Ctx, idx: usize, wid: u32, buf: &mut Vec<u8>) -> DlResult
     }
 }
 
-async fn single_stream(ctx: Arc<Ctx>, size: Option<u64>) -> DlResult<u64> {
+async fn single_stream(ctx: Arc<Ctx>, size: Option<u64>, mut response: Option<reqwest::Response>) -> DlResult<u64> {
     let sh = &ctx.sh;
     let stop = sh.cancel.child_token();
     let _guard = stop.clone().drop_guard();
     {
         let sh = sh.clone();
+        let stop = stop.clone();
+        let mut last = sh.received.load(Ordering::Relaxed);
+        let mut sampled = Instant::now();
         tokio::spawn(async move {
-            let mut last = sh.received.load(Ordering::Relaxed);
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut history_rx = last;
+            let mut history_at = sampled;
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await;
             loop {
                 tokio::select! {
-                    _ = tick.tick() => {}
+                    biased;
                     _ = stop.cancelled() => return,
+                    _ = tick.tick() => {}
                 }
+                let now = Instant::now();
                 let rx = sh.received.load(Ordering::Relaxed);
-                let sp = rx.saturating_sub(last) as f64;
-                last = rx;
+                let dt = now.duration_since(sampled);
                 let prev = sh.speed();
-                let v = if prev == 0.0 { sp } else { prev * 0.6 + sp * 0.4 };
-                sh.speed.store(v.to_bits(), Ordering::Relaxed);
-                let mut h = sh.history.lock();
-                if h.len() >= 120 {
-                    h.pop_front();
+                if prev == 0.0 || dt >= Duration::from_millis(250) {
+                    let sp = rx.saturating_sub(last) as f64 / dt.as_secs_f64().max(0.001);
+                    let v = if prev == 0.0 { sp } else { prev * 0.6 + sp * 0.4 };
+                    sh.speed.store(v.to_bits(), Ordering::Relaxed);
+                    sampled = now;
+                    last = rx;
                 }
-                h.push_back(sp as f32);
+                let interval = now.duration_since(history_at);
+                if interval >= Duration::from_secs(1) {
+                    let sp = rx.saturating_sub(history_rx) as f64 / interval.as_secs_f64();
+                    let mut h = sh.history.lock();
+                    if h.len() >= 120 { h.pop_front(); }
+                    h.push_back(sp as f32);
+                    history_at = now;
+                    history_rx = rx;
+                }
             }
         });
     }
@@ -1122,15 +1152,25 @@ async fn single_stream(ctx: Arc<Ctx>, size: Option<u64>) -> DlResult<u64> {
     let mut have = 0u64;
     loop {
         let route = sh.route.read().clone().ok_or_else(|| DlError::new(ErrorKind::Network, "no route"))?;
+        let reused = response.is_some();
         let res: DlResult<u64> = async {
-            let mut req = route.client.get(&ctx.urls[0]).headers(ctx.headers());
-            if have > 0 {
-                req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
-                if let Some(v) = &ctx.validator {
-                    req = req.header(reqwest::header::IF_RANGE, v.as_str());
+            let resp = if let Some(resp) = response.take() {
+                resp
+            } else {
+                let mut req = route.client.get(&ctx.urls[0]).headers(ctx.headers());
+                if have > 0 {
+                    req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+                    if let Some(v) = &ctx.validator {
+                        req = req.header(reqwest::header::IF_RANGE, v.as_str());
+                    }
                 }
-            }
-            let resp = req.send().await?;
+                tokio::select! {
+                    _ = sh.cancel.cancelled() => return Err(DlError::cancelled()),
+                    r = tokio::time::timeout(STALL_TIMEOUT, req.send()) => {
+                        r.map_err(|_| DlError::new(ErrorKind::Timeout, tr("等待响应超时")))??
+                    }
+                }
+            };
             let st = resp.status().as_u16();
             if !(200..300).contains(&st) {
                 return Err(DlError::from_status(st, retry_after(resp.headers())));
@@ -1142,8 +1182,13 @@ async fn single_stream(ctx: Arc<Ctx>, size: Option<u64>) -> DlResult<u64> {
                 ctx.log(if resumed { trf("从 {0} MB 处续传", &[&format!("{:.1}", have as f64 / 1048576.0)]) } else { tr("服务器不支持续传，从头下载").into() });
             }
             if !resumed {
-                have = 0;
-                ctx.file.set_len(0)?;
+                // The initial open already truncated a fresh part file.
+                if have > 0 {
+                    let file = ctx.file.clone();
+                    tokio::task::spawn_blocking(move || file.set_len(0))
+                        .await.map_err(|e| DlError::new(ErrorKind::Io, e.to_string()))??;
+                    have = 0;
+                }
                 if let Some(t) = sh.table.lock().as_mut() {
                     *t = Table::fresh(t.size, 1, u64::MAX / 4);
                 }
@@ -1153,7 +1198,10 @@ async fn single_stream(ctx: Arc<Ctx>, size: Option<u64>) -> DlResult<u64> {
                 t.claim(0, u64::MAX / 4);
             }
             let mut stream = resp.bytes_stream();
-            let mut buf = Vec::with_capacity(size.unwrap_or(u64::MAX).min((FLUSH_AT + 256 * 1024) as u64) as usize);
+            let limit = size.unwrap_or(u64::MAX);
+            let mut buf = Vec::with_capacity(limit.saturating_sub(have).min(FLUSH_AT as u64) as usize);
+            let mut pending = None;
+            let mut offset = have;
             let end = loop {
                 let next = tokio::select! {
                     n = tokio::time::timeout(CHUNK_TIMEOUT, stream.next()) => n,
@@ -1165,14 +1213,18 @@ async fn single_stream(ctx: Arc<Ctx>, size: Option<u64>) -> DlResult<u64> {
                     Ok(Some(Err(e))) => break Err(DlError::from_reqwest(&e)),
                     Ok(Some(Ok(b))) => b,
                 };
-                ctx.inner.limiter.acquire(chunk.len()).await;
+                if !ctx.allow_chunk(chunk.len()).await { break Err(DlError::cancelled()); }
                 sh.received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                buf.extend_from_slice(&chunk);
-                if buf.len() >= FLUSH_AT {
-                    stream_flush(&ctx, &mut buf, &mut have).await?;
-                }
+                buffer_chunk(&ctx, 0, &mut buf, &mut pending, &mut offset, limit, FLUSH_AT, &chunk).await?;
             };
-            stream_flush(&ctx, &mut buf, &mut have).await?;
+            if end.is_ok() && size.is_none_or(|n| n == offset + buf.len() as u64) {
+                stop.cancel();
+                sh.set_phase(Phase::Finalizing);
+            }
+            // Reconnect only after all earlier writes have succeeded, and
+            // only from their committed byte offset.
+            flush_all(&ctx, 0, &mut buf, &mut pending, &mut offset).await?;
+            have = offset;
             end?;
             let off = have;
             if let Some(s) = size {
@@ -1195,6 +1247,9 @@ async fn single_stream(ctx: Arc<Ctx>, size: Option<u64>) -> DlResult<u64> {
                 return Ok(n);
             }
             Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            // Some servers send a full-file header but immediately close the
+            // probe connection. Fall back once without spending a retry.
+            Err(e) if reused && have == 0 && matches!(e.kind, ErrorKind::Network | ErrorKind::Timeout) => continue,
             Err(e) if e.kind.retryable() && attempt < ctx.retries => {
                 attempt += 1;
                 if e.kind.route_related() && attempt % 2 == 0 {
@@ -1209,25 +1264,6 @@ async fn single_stream(ctx: Arc<Ctx>, size: Option<u64>) -> DlResult<u64> {
             Err(e) => return Err(e),
         }
     }
-}
-
-async fn stream_flush(ctx: &Ctx, buf: &mut Vec<u8>, off: &mut u64) -> DlResult<()> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    let n = buf.len() as u64;
-    let mut b = write_at(&ctx.file, std::mem::take(buf), *off).await?;
-    b.clear();
-    *buf = b;
-    *off += n;
-    ctx.sh.stream_done.store(*off, Ordering::Relaxed);
-    if let Some(t) = ctx.sh.table.lock().as_mut() {
-        if t.segs.len() == 1 {
-            t.reserve(0, n as usize);
-            t.commit(0, n);
-        }
-    }
-    Ok(())
 }
 
 /// A plain HTML response without an attachment filename is a web page, not a download.

@@ -1,4 +1,4 @@
-use crate::error::{DlError, DlResult};
+use crate::error::{DlError, DlResult, ErrorKind};
 use crate::request::RequestSpec;
 use reqwest::header::{HeaderMap, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
@@ -106,13 +106,22 @@ pub fn sanitize_filename(name: &str) -> String {
 /// Probe with `GET Range: bytes=0-0`: works with presigned URLs that reject HEAD, and
 /// tells us size + range support in one round trip.
 pub async fn probe(client: &reqwest::Client, spec: &RequestSpec, url: &str, ua: &str, timeout: Duration) -> DlResult<ProbeInfo> {
+    probe_stream(client, spec, url, ua, timeout).await.map(|(info, _)| info)
+}
+
+/// A server that ignores Range may already be sending the entire resource.
+/// Apply the probe deadline only to the headers. The download loop owns the
+/// body deadline, including for files that take minutes to transfer.
+pub(crate) async fn probe_stream(
+    client: &reqwest::Client, spec: &RequestSpec, url: &str, ua: &str, timeout: Duration,
+) -> DlResult<(ProbeInfo, Option<reqwest::Response>)> {
     let started = std::time::Instant::now();
     let req = client
         .get(url)
         .headers(spec.header_map(ua))
-        .header(reqwest::header::RANGE, "bytes=0-0")
-        .timeout(timeout);
-    let mut resp = req.send().await?;
+        .header(reqwest::header::RANGE, "bytes=0-0");
+    let mut resp = tokio::time::timeout(timeout, req.send()).await
+        .map_err(|_| DlError::new(ErrorKind::Timeout, crate::lang::tr("等待响应超时")))??;
     let body_len = resp.content_length();
     let status = resp.status().as_u16();
     let headers = std::mem::take(resp.headers_mut());
@@ -120,11 +129,14 @@ pub async fn probe(client: &reqwest::Client, spec: &RequestSpec, url: &str, ua: 
     // A one-byte body normally arrives with the headers. Give hyper a
     // short opportunity to pool the connection, but never spend the full
     // request deadline waiting for an optional byte on a stalled socket.
-    if status == 206 && body_len == Some(1) {
-        let _ = tokio::time::timeout(Duration::from_millis(80), resp.bytes()).await;
+    let stream = if status == 200 && !headers.contains_key(CONTENT_RANGE) {
+        Some(resp)
     } else {
-        drop(resp);
-    }
+        if status == 206 && body_len == Some(1) {
+            let _ = tokio::time::timeout(Duration::from_millis(80), resp.bytes()).await;
+        }
+        None
+    };
 
     let hs = |k| headers.get(k).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(|s| s.to_string());
     let mut info = ProbeInfo {
@@ -168,7 +180,7 @@ pub async fn probe(client: &reqwest::Client, spec: &RequestSpec, url: &str, ua: 
     if let Some(n) = &info.filename {
         info.filename = Some(sanitize_filename(n));
     }
-    Ok(info)
+    Ok((info, stream))
 }
 
 #[cfg(test)]
