@@ -73,13 +73,17 @@ async fn grouped_removal_only_moves_requested_records_and_allows_restore() {
             .unwrap();
         ids.push(out.id);
     }
+    let before = engine.deleted_revision();
     engine
         .remove_many(&[ids[0], ids[0], ids[2]], RemoveMode::KeepFiles)
         .await;
     assert_eq!(engine.deleted().len(), 2);
+    let removed = engine.deleted_revision();
+    assert_ne!(before, removed);
     let kept: Vec<_> = engine.progress_views(0).iter().map(|v| v.id).collect();
     assert_eq!(kept, [ids[3], ids[1]]);
     assert!(engine.restore(ids[2]));
+    assert_ne!(removed, engine.deleted_revision());
     assert!(engine.restore(ids[0]));
     assert_eq!(engine.progress_views(0).len(), 4);
     engine.shutdown().await;
@@ -119,5 +123,42 @@ async fn failed_group_member_is_retained_and_successful_one_is_removed() {
     assert_eq!(views[0].id, ids[0]);
     assert!(!dir.path().join("file-1.bin").exists());
     assert!(dir.path().join("file-0.bin").is_dir());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_validates_each_url_and_reuses_existing_and_pasted_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(Some(dir.path().join("state"))).unwrap();
+    let first = "https://example.org/a";
+    let second = "https://example.org/b";
+    let original = engine.add_urls(&[first], true).pop().unwrap().unwrap();
+    let mut results = engine
+        .add_urls(&[first, "ftp://example.org/b", second, second], true)
+        .into_iter();
+    let existing = results.next().unwrap().unwrap();
+    assert!(existing.existed);
+    assert_eq!(existing.id, original.id);
+    assert!(results.next().unwrap().is_err());
+    let added = results.next().unwrap().unwrap();
+    let repeated = results.next().unwrap().unwrap();
+    assert!(!added.existed);
+    assert!(repeated.existed);
+    assert_eq!(repeated.id, added.id);
+    assert!(results.next().is_none());
+    let views = engine.progress_views(0);
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().all(|v| v.status == Status::Paused));
+    engine
+        .remove_many(&[original.id, added.id], RemoveMode::KeepFiles)
+        .await;
+    let removed = engine.deleted_revision();
+    engine.purge_deleted(Some(added.id));
+    let purged = engine.deleted_revision();
+    assert_ne!(purged, removed);
+    assert_eq!(engine.deleted().len(), 1);
+    engine.purge_deleted(Some(added.id));
+    assert_eq!(purged, engine.deleted_revision());
+    assert!(engine.restore(original.id));
     engine.shutdown().await;
 }

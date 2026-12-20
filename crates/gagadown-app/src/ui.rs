@@ -326,12 +326,12 @@ pub(super) mod ic {
 }
 const TASK_HEIGHT: f32 = 46.;
 
-fn visible_rows(count: usize, top: f32, height: f32) -> std::ops::Range<usize> {
+fn visible_rows(count: usize, top: f32, height: f32, stride: f32) -> std::ops::Range<usize> {
     const BUFFER: f32 = 3.;
-    let first = ((top / TASK_HEIGHT).floor() - BUFFER) as usize;
-    let end = (((top + height) / TASK_HEIGHT).ceil() + BUFFER) as usize;
+    let first = ((top / stride).floor() - BUFFER) as usize;
+    let end = (((top + height) / stride).ceil() + BUFFER) as usize;
     // Leave the final viewport populated while GPUI clamps offsets after a filter change.
-    let last_page = count.saturating_sub((height / TASK_HEIGHT).ceil() as usize + 1);
+    let last_page = count.saturating_sub((height / stride).ceil() as usize + 1);
     first.min(last_page)..end.min(count)
 }
 
@@ -702,9 +702,9 @@ impl Desktop {
         let page = match self.page {
             Page::Downloads => self.downloads(p, window, cx),
             Page::Settings => self.settings(p, cx),
-            Page::Cache => self.cache_page(p, cx),
+            Page::Cache => self.cache_page(p, window, cx),
             Page::Extension => self.extension(p, cx),
-            Page::Trash => self.trash(p, cx),
+            Page::Trash => self.trash(p, window, cx),
         };
         let (page_dy, page_alpha) = self.anim.page_enter();
         let welcome = self.page == Page::Downloads
@@ -751,6 +751,8 @@ impl Desktop {
                 .when(self.page == Page::Downloads, |d| {
                     d.track_scroll(&self.downloads_scroll)
                 })
+                .when(self.page == Page::Trash, |d| d.track_scroll(&self.trash_scroll))
+                .when(self.page == Page::Cache, |d| d.track_scroll(&self.cache_scroll))
                 .when(self.page == Page::Settings, |d| d.px(px(24.)))
                 .when(
                     !matches!(self.page, Page::Downloads | Page::Settings | Page::Cache),
@@ -1220,23 +1222,7 @@ impl Desktop {
             .hover(|s| s.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)))
     }
     fn footer(&self, p: Pal) -> Div {
-        let mut running = 0;
-        let mut queued = 0;
-        let mut done = 0u64;
-        let mut total = 0u64;
-        for v in &self.views {
-            match v.status {
-                Status::Running => {
-                    running += 1;
-                    if let Some(n) = v.size {
-                        total += n;
-                        done += v.downloaded;
-                    }
-                }
-                Status::Queued => queued += 1,
-                _ => {}
-            }
-        }
+        let ProgressStats { running, queued, done, total, .. } = self.stats;
         let busy = running > 0;
         let mut bar = row()
             .flex_shrink_0()
@@ -1246,7 +1232,7 @@ impl Desktop {
             .bg(rgb(if busy { p.accent } else { p.chrome }))
             .text_color(rgb(if busy { 0xffffff } else { p.weak }))
             .child(icon(ic::ARROW_DOWN, 12.))
-            .child(speed(self.engine.total_speed()));
+            .child(speed(self.stats.speed));
         if busy {
             bar = bar.child(trf("{} 个下载中", &[&running]));
         }
@@ -1343,11 +1329,7 @@ impl Desktop {
             if self.page == page {
                 item = item.text_color(rgb(p.text));
             }
-            let n = self
-                .views
-                .iter()
-                .filter(|v| v.status == Status::Running)
-                .count();
+            let n = self.stats.running;
             if page == Page::Downloads && n > 0 {
                 item = item.child(
                     div()
@@ -1836,7 +1818,7 @@ impl Desktop {
                         .child(p.sub(tr("暂无"))),
                 );
             }
-            let visible = visible_rows(rows.len(), scroll_top - y, viewport);
+            let visible = visible_rows(rows.len(), scroll_top - y, viewport, TASK_HEIGHT);
             // Limit the reveal to one screen even for very long histories.
             let group_height = if group_t >= 0.999 { full_h } else { full_h.min(viewport) * group_t };
             y += group_height;
@@ -2570,8 +2552,11 @@ impl Desktop {
         div()
     }
 
-    fn trash(&self, p: Pal, cx: &Cx) -> Div {
-        let mut page = col().gap_3().flex_shrink_0().child(
+    fn trash(&self, p: Pal, window: &Window, cx: &Cx) -> Div {
+        const ROW: f32 = 48.;
+        const GAP: f32 = 12.;
+        const STRIDE: f32 = ROW + GAP;
+        let mut page = col().gap(px(GAP)).flex_shrink_0().child(
             row()
                 .child(heading(tr("回收站")))
                 .child(p.sub(self.deleted.len().to_string()))
@@ -2588,7 +2573,13 @@ impl Desktop {
         if self.deleted.is_empty() {
             return page.child(p.sub(tr("回收站是空的")));
         }
-        for d in &self.deleted {
+        let top = -f32::from(self.trash_scroll.offset().y) - STRIDE;
+        let visible = visible_rows(self.deleted.len(), top, window.viewport_size().height.into(), STRIDE);
+        let spacer = |n: usize| div().h(px(n as f32 * STRIDE - GAP)).flex_shrink_0();
+        if visible.start > 0 {
+            page = page.child(spacer(visible.start));
+        }
+        for d in &self.deleted[visible.clone()] {
             let id = d.rec.id;
             let state = match d.mode {
                 RemoveMode::KeepFiles => "保留文件",
@@ -2597,7 +2588,8 @@ impl Desktop {
             };
             page = page.child(
                 row()
-                    .h(px(48.))
+                    .h(px(ROW))
+                    .flex_shrink_0()
                     .hover(|d| d.bg(rgb(p.tint)))
                     .child(self.file_icon(d.rec.id, &d.rec.filename, p, 20.))
                     .child(
@@ -2617,11 +2609,13 @@ impl Desktop {
                                 cx,
                                 format!("restore-{id}"),
                                 tr("恢复"),
-                                move |a, _, cx| {
-                                    if !a.engine.restore(id) {
-                                        a.toast(tr("无法恢复"), true);
-                                    }
-                                    a.refresh(cx);
+                                move |a, _, _| {
+                                    let engine = a.engine.clone();
+                                    let tx = a.tx.clone();
+                                    a.rt.spawn_blocking(move || {
+                                        let signal = if engine.restore(id) { Signal::Refresh } else { Signal::RestoreFailed };
+                                        let _ = tx.try_send(signal);
+                                    });
                                 },
                             ))
                             .child(
@@ -2629,9 +2623,13 @@ impl Desktop {
                                     cx,
                                     format!("purge-{id}"),
                                     tr("彻底删除"),
-                                    move |a, _, cx| {
-                                        a.engine.purge_deleted(Some(id));
-                                        a.refresh(cx);
+                                    move |a, _, _| {
+                                        let engine = a.engine.clone();
+                                        let tx = a.tx.clone();
+                                        a.rt.spawn_blocking(move || {
+                                            engine.purge_deleted(Some(id));
+                                            let _ = tx.try_send(Signal::Refresh);
+                                        });
                                     },
                                 )
                                 .text_color(rgb(p.red)),
@@ -2639,10 +2637,13 @@ impl Desktop {
                     ),
             );
         }
+        if visible.end < self.deleted.len() {
+            page = page.child(spacer(self.deleted.len() - visible.end));
+        }
         page
     }
 
-    fn cache_page(&self, p: Pal, cx: &Cx) -> Div {
+    fn cache_page(&self, p: Pal, window: &Window, cx: &Cx) -> Div {
         let mut page = col().flex_shrink_0().child(
             row()
                 .h(px(46.))
@@ -2711,7 +2712,17 @@ impl Desktop {
             if has_action {
                 page = page.child(actions);
             }
-            for (i, item) in c.items.iter().enumerate() {
+            const ROW: f32 = 26.;
+            // Allow for wrapping statistics and actions above the rows.
+            let top = -f32::from(self.cache_scroll.offset().y);
+            let viewport = f32::from(window.viewport_size().height);
+            let visible = visible_rows(c.items.len(), top - 320., viewport + 320., ROW);
+            let spacer = |n: usize| div().h(px(n as f32 * ROW)).flex_shrink_0();
+            if visible.start > 0 {
+                page = page.child(spacer(visible.start));
+            }
+            for i in visible.clone() {
+                let item = &c.items[i];
                 let path = item.path.clone();
                 let (label, color) = match item.kind {
                     CacheKind::Active => ("下载中", p.accent),
@@ -2721,7 +2732,8 @@ impl Desktop {
                 page = page.child(
                     row()
                         .id(("cache-item", i))
-                        .h(px(26.))
+                        .h(px(ROW))
+                        .flex_shrink_0()
                         .px(px(20.))
                         .gap_0()
                         .cursor_pointer()
@@ -2739,6 +2751,9 @@ impl Desktop {
                         )
                         .on_click(cx.listener(move |a, _, _, _| a.reveal(&path))),
                 );
+            }
+            if visible.end < c.items.len() {
+                page = page.child(spacer(c.items.len() - visible.end));
             }
         }
         page

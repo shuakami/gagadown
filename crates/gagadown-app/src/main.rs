@@ -2,7 +2,7 @@
 use gagadown_core::config::{ProxyMode, Settings};
 use gagadown_core::engine::{CacheKind, CacheReport, Engine, PopupEvent};
 use gagadown_core::lang::LangPref;
-use gagadown_core::task::{AddRequest, DeletedRecord, Phase, RemoveMode, SegView, Status, TaskView, now_secs};
+use gagadown_core::task::{DeletedRecord, Phase, RemoveMode, SegView, Status, TaskView, now_secs};
 use parking_lot::Mutex;
 use std::path::Path;
 use std::sync::Arc;
@@ -518,6 +518,7 @@ enum Signal {
     Show,
     Quit,
     Refresh,
+    RestoreFailed,
     OpenFailed(std::io::Error),
     Cache(CacheReport),
     Folder(bool, std::path::PathBuf),
@@ -528,6 +529,15 @@ struct ErrorReport {
     name: String,
     summary: String,
     text: String,
+}
+
+#[derive(Default)]
+struct ProgressStats {
+    running: usize,
+    queued: usize,
+    done: u64,
+    total: u64,
+    speed: f64,
 }
 
 struct Desktop {
@@ -549,6 +559,8 @@ struct Desktop {
     checked_files_at: Option<Instant>,
     missing_files: Arc<HashMap<Uuid, std::path::PathBuf>>,
     refresh_pending: bool,
+    stats: ProgressStats,
+    deleted_revision: u64,
     deleted: Vec<DeletedRecord>,
     page: Page,
     selected: Option<Uuid>,
@@ -560,6 +572,8 @@ struct Desktop {
     resizing: bool,
     anim: anim::Animator,
     downloads_scroll: gpui::ScrollHandle,
+    trash_scroll: gpui::ScrollHandle,
+    cache_scroll: gpui::ScrollHandle,
     input: Entity<TextInput>,
     mock_preview: Option<MockDownloadPreview>,
     dev_warning: bool,
@@ -632,6 +646,8 @@ impl Desktop {
             checked_files_at: None,
             missing_files: Default::default(),
             refresh_pending: false,
+            stats: Default::default(),
+            deleted_revision: 0,
             deleted: Vec::new(),
             page: Page::Downloads,
             selected: None,
@@ -643,6 +659,8 @@ impl Desktop {
             resizing: false,
             anim: anim::Animator::new(),
             downloads_scroll: gpui::ScrollHandle::new(),
+            trash_scroll: gpui::ScrollHandle::new(),
+            cache_scroll: gpui::ScrollHandle::new(),
             mock_preview: None,
             dev_warning: dev_mode(),
             report: None,
@@ -694,13 +712,24 @@ impl Desktop {
         self.loading_views = true;
         let engine = self.engine.clone();
         let missing = self.missing_files.clone();
-        let read = self.rt.spawn_blocking(move || Self::snapshot(&engine, &missing));
+        let trash_revision = (self.page == Page::Trash).then_some(self.deleted_revision);
+        let read = self.rt.spawn_blocking(move || {
+            let views = Self::snapshot(&engine, &missing);
+            let deleted = trash_revision.and_then(|previous| {
+                let revision = engine.deleted_revision();
+                if previous == revision { return None; }
+                let mut rows = engine.deleted();
+                rows.sort_by_key(|d| std::cmp::Reverse(d.deleted_at));
+                Some((revision, rows))
+            });
+            (views, deleted)
+        });
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |app, cx| {
                 app.loading_views = false;
                 match result {
-                    Ok(views) => app.apply_views(views, cx),
+                    Ok((views, deleted)) => app.apply_views(views, deleted, cx),
                     Err(error) => tracing::error!(target:"gagadown_ui","Refresh failed: {error}"),
                 }
                 if std::mem::take(&mut app.refresh_pending) {
@@ -711,7 +740,12 @@ impl Desktop {
         .detach();
     }
 
-    fn apply_views(&mut self, mut views: Vec<Arc<TaskView>>, cx: &mut Context<Self>) {
+    fn apply_views(
+        &mut self,
+        mut views: Vec<Arc<TaskView>>,
+        deleted: Option<(u64, Vec<DeletedRecord>)>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.checking_files
             && self.checked_files_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
             && views.iter().any(|v| v.status == Status::Completed)
@@ -739,9 +773,20 @@ impl Desktop {
         if let Some(mock) = &self.mock_preview {
             views.insert(0, Arc::new(mock.view(Instant::now())));
         }
+        let mut stats = ProgressStats::default();
         for v in &mut views {
-            if v.status == Status::Completed {
-                continue;
+            match v.status {
+                Status::Completed => continue,
+                Status::Running => {
+                    stats.running += 1;
+                    stats.speed += v.speed;
+                    if let Some(size) = v.size {
+                        stats.total += size;
+                        stats.done += v.downloaded;
+                    }
+                }
+                Status::Queued => stats.queued += 1,
+                _ => {}
             }
             if !v.history.is_empty() {
                 self.speed_history.insert(v.id, v.history.clone());
@@ -751,12 +796,13 @@ impl Desktop {
                 Arc::make_mut(v).history = cached.clone();
             }
         }
+        self.stats = stats;
         let rows_changed = self.views.len() != views.len() || self.views.iter().zip(&views).any(|(a, b)| {
             !Arc::ptr_eq(a, b) && (a.id != b.id || a.status != b.status || a.filename != b.filename
                 || a.host != b.host || a.finished_at != b.finished_at || a.created_at != b.created_at)
         });
         #[cfg(windows)]
-        let icons_changed = rows_changed || self.page == Page::Trash || self.views.iter().zip(&views).any(|(a, b)| {
+        let icons_changed = rows_changed || deleted.is_some() || self.views.iter().zip(&views).any(|(a, b)| {
             !Arc::ptr_eq(a, b) && (a.path != b.path || a.file_missing != b.file_missing)
         });
         self.views = views;
@@ -778,9 +824,11 @@ impl Desktop {
         if !self.refresh_pending {
             self.close_missing_popups(cx);
         }
-        if self.page == Page::Trash {
-            self.deleted = self.engine.deleted();
-            self.deleted.sort_by_key(|d| std::cmp::Reverse(d.deleted_at));
+        if self.page != Page::Trash {
+            self.deleted_revision = 0;
+        } else if let Some((revision, rows)) = deleted {
+            self.deleted_revision = revision;
+            self.deleted = rows;
         }
         #[cfg(windows)]
         if icons_changed {
@@ -929,13 +977,9 @@ impl Desktop {
             return;
         }
         let mut added = 0;
-        for url in text.split_whitespace().filter(|u| u.contains("://")) {
-            let req = AddRequest {
-                url: url.to_string(),
-                source: Some("manual".into()),
-                ..Default::default()
-            };
-            match self.engine.add(req, None) {
+        let urls: Vec<_> = text.split_whitespace().filter(|u| u.contains("://")).collect();
+        for outcome in self.engine.add_urls(&urls, false) {
+            match outcome {
                 Ok(o) if o.existed => self.toast(trf("已在列表中：{}", &[&o.filename]), false),
                 Ok(_) => added += 1,
                 Err(e) => self.toast(format!("{e}"), true),
@@ -1102,8 +1146,8 @@ fn main() {
     // A replacement process must wait until the old engine releases its lock.
     let restarting = std::env::args().any(|a| a == "--restart-after");
     let deadline = Instant::now() + Duration::from_secs(10);
-    let engine = loop {
-        let result = Engine::new(None);
+    let startup = loop {
+        let result = Engine::acquire(None);
         if restarting
             && Instant::now() < deadline
             && result
@@ -1115,7 +1159,7 @@ fn main() {
         }
         break result;
     };
-    let engine = match engine {
+    let startup = match startup {
         Ok(e) => e,
         Err(e) if e.kind == gagadown_core::error::ErrorKind::AlreadyRunning => {
             let port = std::fs::read(gagadown_core::engine::default_data_dir().join("settings.json"))
@@ -1150,10 +1194,34 @@ fn main() {
             std::process::exit(1);
         }
     };
-    diagnostics::install_diagnostics(engine.data_dir().to_path_buf());
-    let st = engine.settings();
-    win::set_autostart(st.launch_at_login);
+    let st = startup.settings().clone();
     let silent = st.launch_at_login && st.start_minimized && std::env::args().any(|a| a == "--autostart");
+    // Keep GPUI on the main thread while a blocking worker reads history.
+    // A second invocation has already taken the /api/show path above.
+    let (initial_tx, initial_rx) = std::sync::mpsc::channel();
+    let load = rt.spawn_blocking(move || {
+        let engine = startup.start()?;
+        if !silent {
+            let source = engine.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = initial_tx.send(Desktop::snapshot(&source, &HashMap::new()));
+            });
+        }
+        Ok::<_, gagadown_core::error::DlError>(engine)
+    });
+    let app = application(&st);
+    let engine = match rt.block_on(load).expect("engine loader") {
+        Ok(engine) => engine,
+        Err(e) => {
+            let _ = rfd::MessageDialog::new()
+                .set_title("GaGaDown")
+                .set_description(format!("{e}"))
+                .show();
+            std::process::exit(1);
+        }
+    };
+    diagnostics::install_diagnostics(engine.data_dir().to_path_buf());
+    win::set_autostart(st.launch_at_login);
     let api_error = Arc::new(Mutex::new(None));
     {
         let e = engine.clone();
@@ -1172,16 +1240,7 @@ fn main() {
     });
     let app_engine = engine.clone();
     let engine_dir = engine.data_dir().to_owned();
-    // Build the first list while GPUI initializes its renderer and fonts.
-    // Never wait for it on the window thread.
-    let (initial_tx, initial_rx) = std::sync::mpsc::channel();
-    if !silent {
-        let source = engine.clone();
-        rt.spawn_blocking(move || {
-            let _ = initial_tx.send(Desktop::snapshot(&source, &HashMap::new()));
-        });
-    }
-    application(&st).with_quit_mode(QuitMode::Explicit).run(move |cx| {
+    app.with_quit_mode(QuitMode::Explicit).run(move |cx| {
         for (name, bytes) in [
             ("Inter", include_bytes!("../../../assets/Inter.ttf").as_slice()),
             // Keep a dummy U+006D ('m') glyph in Phosphor.ttf: GPUI's Linux CosmicTextSystem
@@ -1202,7 +1261,7 @@ fn main() {
         model.update(cx, |app, cx| {
             if !silent || app.tray.is_none() {
                 if let Ok(views) = initial_rx.try_recv() {
-                    app.apply_views(views, cx);
+                    app.apply_views(views, None, cx);
                     loaded = true;
                 }
                 app.show_main(cx);
@@ -1255,6 +1314,7 @@ fn main() {
                             }
                             Signal::Show => app.show_main(cx),
                             Signal::Refresh => {}
+                            Signal::RestoreFailed => app.toast(tr("无法恢复"), true),
                             Signal::OpenFailed(error) => {
                                 app.toast(trf("打开失败：{}", &[&error]), true);
                                 if app.main.is_none() {

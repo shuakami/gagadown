@@ -11,7 +11,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -147,6 +147,7 @@ pub struct Inner {
     show_requested: std::sync::atomic::AtomicBool,
     pub tasks: RwLock<Vec<Arc<TaskEntry>>>,
     pub deleted: Mutex<Vec<DeletedRecord>>,
+    deleted_revision: AtomicU64,
     pub routes: RouteManager,
     pub limiter: Limiter,
     pub conn_budget: Arc<Semaphore>,
@@ -290,24 +291,25 @@ pub fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("gagadown"))
 }
 
-impl Engine {
-    /// Must be called inside a tokio runtime.
-    pub fn new(data_dir: Option<PathBuf>) -> DlResult<Self> {
-        let data_dir = data_dir.unwrap_or_else(default_data_dir);
-        std::fs::create_dir_all(&data_dir)?;
-        // Lock before reading state or spawning the scheduler. GUI autostart,
-        // manual launches and CLI serve must never own the same tasks twice.
-        let instance_lock = std::fs::OpenOptions::new()
-            .create(true).truncate(false).read(true).write(true)
-            .open(data_dir.join("engine.lock"))?;
-        fs4::FileExt::try_lock(&instance_lock)
-            .map_err(|e| DlError::new(ErrorKind::AlreadyRunning, trf("GaGaDown 已在运行：{0}", &[&e])))?;
+/// Owns the instance lock during the handoff from the UI to the loader.
+pub struct EngineStartup {
+    data_dir: PathBuf,
+    instance_lock: std::fs::File,
+    settings: Settings,
+}
+
+impl EngineStartup {
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Load the task history and start scheduling inside a Tokio runtime.
+    pub fn start(self) -> DlResult<Engine> {
+        let Self { data_dir, instance_lock, settings } = self;
         let state_cipher = crate::secure_state::StateCipher::load_or_create()
             .map_err(|e| DlError::new(ErrorKind::Io, trf("无法安全访问系统密钥环，GaGaDown 未读取任务记录：{0}", &[&e])))?;
         let api_token = crate::secure_state::load_or_create_api_token()
             .map_err(|e| DlError::new(ErrorKind::Io, trf("无法创建浏览器插件配对密钥：{0}", &[&e])))?;
-        let settings: Settings = read_json::<Settings>(&data_dir.join("settings.json")).unwrap_or_default().sanitized();
-        crate::lang::set_pref(settings.language);
         let state_path = data_dir.join("state.json");
         let state: State = if state_path.exists() {
             let stored = std::fs::read(&state_path)?;
@@ -354,6 +356,7 @@ impl Engine {
             show_requested: std::sync::atomic::AtomicBool::new(false),
             tasks: RwLock::new(tasks),
             deleted: Mutex::new(state.deleted),
+            deleted_revision: AtomicU64::new(1),
             routes,
             dirty: AtomicBool::new(false),
             save_lock: Mutex::new(()),
@@ -375,6 +378,29 @@ impl Engine {
             engine.detect_proxies();
         }
         Ok(engine)
+    }
+}
+
+impl Engine {
+    /// Must be called inside a tokio runtime.
+    pub fn new(data_dir: Option<PathBuf>) -> DlResult<Self> {
+        Self::acquire(data_dir)?.start()
+    }
+
+    /// Check for an existing instance before initializing the window system.
+    pub fn acquire(data_dir: Option<PathBuf>) -> DlResult<EngineStartup> {
+        let data_dir = data_dir.unwrap_or_else(default_data_dir);
+        std::fs::create_dir_all(&data_dir)?;
+        // Lock before reading state or spawning the scheduler. GUI autostart,
+        // manual launches and CLI serve must never own the same tasks twice.
+        let instance_lock = std::fs::OpenOptions::new()
+            .create(true).truncate(false).read(true).write(true)
+            .open(data_dir.join("engine.lock"))?;
+        fs4::FileExt::try_lock(&instance_lock)
+            .map_err(|e| DlError::new(ErrorKind::AlreadyRunning, trf("GaGaDown 已在运行：{0}", &[&e])))?;
+        let settings: Settings = read_json::<Settings>(&data_dir.join("settings.json")).unwrap_or_default().sanitized();
+        crate::lang::set_pref(settings.language);
+        Ok(EngineStartup { data_dir, instance_lock, settings })
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -644,22 +670,20 @@ impl Engine {
         Ok(info)
     }
 
-    pub fn add(&self, req: AddRequest, probe: Option<&ProbeInfo>) -> DlResult<AddOutcome> {
-        let url = req.url.trim().to_string();
+    fn prepare(&self, req: AddRequest, probe: Option<&ProbeInfo>) -> DlResult<TaskRecord> {
+        let url = if req.url.len() == req.url.trim().len() { req.url } else { req.url.trim().to_owned() };
         let parsed = url::Url::parse(&url).map_err(|e| DlError::new(ErrorKind::Other, trf("链接无效: {0}", &[&e])))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(DlError::new(ErrorKind::Other, tr("只支持 http/https 链接")));
         }
         let filename = req
             .filename
-            .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| probe.and_then(|p| p.filename.clone()))
             .map(|s| sanitize_filename(&s))
             .unwrap_or_default();
-        let size = probe.and_then(|p| p.size).or(req.size_hint);
         let spec = RequestSpec {
-            url: url.clone(),
+            url,
             mirrors: req.mirrors,
             headers: req.headers,
             cookies: req.cookies,
@@ -667,60 +691,14 @@ impl Engine {
             user_agent: req.user_agent,
         };
 
-        let tasks = self.inner.tasks.read();
-        let updates = self.data_dir().join("updates");
-        let installer = req.source.as_deref() == Some("updater")
-            && req.dir.as_deref() == Some(updates.as_path());
-        for t in tasks.iter() {
-            let mut r = t.rec.lock();
-            if installer != is_installer(&r.source, &r.dir, &updates) {
-                continue;
-            }
-            if r.spec.url == url && r.status != Status::Completed {
-                if matches!(r.status, Status::Failed | Status::Paused) {
-                    r.spec = spec.clone();
-                    r.status = Status::Queued;
-                    r.error = None;
-                }
-                if r.status == Status::Queued {
-                    self.inner.dirty.store(true, Ordering::Relaxed);
-                    self.inner.slot_available.notify_one();
-                }
-                return Ok(AddOutcome { id: r.id, existed: true, refreshed: false, filename: r.filename.clone() });
-            }
-        }
-        if req.allow_refresh && !installer && !filename.is_empty() {
-            for t in tasks.iter() {
-                let mut r = t.rec.lock();
-                if is_installer(&r.source, &r.dir, &updates) {
-                    continue;
-                }
-                let stuck = r.status == Status::Failed || r.status == Status::Paused;
-                let same_size = match (r.size, size) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                };
-                if stuck && same_size && r.filename.eq_ignore_ascii_case(&filename) {
-                    r.spec = spec.clone();
-                    r.status = Status::Queued;
-                    r.error = None;
-                    r.auto_retries = 0;
-                    r.log.push(LogLine { at: now_secs(), text: tr("已从浏览器续上新链接").into() });
-                    self.inner.dirty.store(true, Ordering::Relaxed);
-                    self.inner.slot_available.notify_one();
-                    return Ok(AddOutcome { id: r.id, existed: true, refreshed: true, filename: r.filename.clone() });
-                }
-            }
-        }
-
-        drop(tasks);
-        let rec = TaskRecord {
+        Ok(TaskRecord {
             id: Uuid::new_v4(),
             spec,
             dir: req.dir.unwrap_or_else(|| self.inner.settings.read().download_dir.clone()),
-            filename: filename.clone(),
+            filename,
             path: None,
-            size,
+            // Size is only a hint until the download starts.
+            size: None,
             ranges: probe.map(|p| p.ranges).unwrap_or(false),
             etag: None,
             last_modified: None,
@@ -740,12 +718,115 @@ impl Engine {
             elapsed_secs: 0.0,
             source: req.source.unwrap_or_else(|| "manual".into()),
             log: Vec::new(),
-        };
+        })
+    }
+
+    /// Parse pasted links before locking the list, index existing live tasks
+    /// once, and dispatch the resulting queue in a single scheduler pass.
+    pub fn add_urls(&self, urls: &[&str], start_paused: bool) -> Vec<DlResult<AddOutcome>> {
+        if urls.is_empty() { return Vec::new(); }
+        if let [url] = urls && !start_paused {
+            return vec![self.add(AddRequest { url: (*url).to_owned(), ..Default::default() }, None)];
+        }
+        let prepared: Vec<_> = urls.iter().map(|url| {
+            self.prepare(AddRequest { url: (*url).to_owned(), start_paused, ..Default::default() }, None)
+        }).collect();
+        let mut tasks = self.inner.tasks.write();
+        let updates = self.data_dir().join("updates");
+        let mut live = HashMap::new();
+        for t in tasks.iter() {
+            let r = t.rec.lock();
+            if r.status != Status::Completed && !is_installer(&r.source, &r.dir, &updates) {
+                live.entry(r.spec.url.clone()).or_insert_with(|| t.clone());
+            }
+        }
+        let mut added = Vec::new();
+        let mut changed = false;
+        let results = prepared.into_iter().map(|rec| {
+            let rec = rec?;
+            if let Some(entry) = live.get(&rec.spec.url) {
+                let mut r = entry.rec.lock();
+                if r.status != Status::Completed {
+                    if !start_paused && matches!(r.status, Status::Failed | Status::Paused) {
+                        r.spec = rec.spec;
+                        r.status = Status::Queued;
+                        r.error = None;
+                        r.next_retry_at = None;
+                        changed = true;
+                    }
+                    return Ok(AddOutcome { id: r.id, existed: true, refreshed: false, filename: r.filename.clone() });
+                }
+            }
+            let outcome = AddOutcome { id: rec.id, existed: false, refreshed: false, filename: rec.filename.clone() };
+            let url = rec.spec.url.clone();
+            let entry = TaskEntry::new(rec);
+            live.insert(url, entry.clone());
+            added.push(entry);
+            changed = true;
+            Ok(outcome)
+        }).collect();
+        tasks.splice(..0, added);
+        drop(tasks);
+        if changed {
+            self.inner.dirty.store(true, Ordering::Relaxed);
+            if !start_paused { self.schedule(); }
+        }
+        results
+    }
+
+    pub fn add(&self, req: AddRequest, probe: Option<&ProbeInfo>) -> DlResult<AddOutcome> {
+        let allow_refresh = req.allow_refresh;
+        let size = probe.and_then(|p| p.size).or(req.size_hint);
+        let rec = self.prepare(req, probe)?;
+        let mut tasks = self.inner.tasks.write();
+        let updates = self.data_dir().join("updates");
+        let installer = is_installer(&rec.source, &rec.dir, &updates);
+        for t in tasks.iter() {
+            let mut r = t.rec.lock();
+            if installer != is_installer(&r.source, &r.dir, &updates) {
+                continue;
+            }
+            if r.spec.url == rec.spec.url && r.status != Status::Completed {
+                if matches!(r.status, Status::Failed | Status::Paused) {
+                    r.spec = rec.spec;
+                    r.status = Status::Queued;
+                    r.error = None;
+                }
+                if r.status == Status::Queued {
+                    self.inner.dirty.store(true, Ordering::Relaxed);
+                    self.inner.slot_available.notify_one();
+                }
+                return Ok(AddOutcome { id: r.id, existed: true, refreshed: false, filename: r.filename.clone() });
+            }
+        }
+        if allow_refresh && !installer && !rec.filename.is_empty() {
+            for t in tasks.iter() {
+                let mut r = t.rec.lock();
+                if is_installer(&r.source, &r.dir, &updates) {
+                    continue;
+                }
+                let stuck = r.status == Status::Failed || r.status == Status::Paused;
+                let same_size = match (r.size, size) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                if stuck && same_size && r.filename.eq_ignore_ascii_case(&rec.filename) {
+                    r.spec = rec.spec;
+                    r.status = Status::Queued;
+                    r.error = None;
+                    r.auto_retries = 0;
+                    r.log.push(LogLine { at: now_secs(), text: tr("已从浏览器续上新链接").into() });
+                    self.inner.dirty.store(true, Ordering::Relaxed);
+                    self.inner.slot_available.notify_one();
+                    return Ok(AddOutcome { id: r.id, existed: true, refreshed: true, filename: r.filename.clone() });
+                }
+            }
+        }
+
         let id = rec.id;
-        let entry = TaskEntry::new(rec);
-        // Size alone is an estimate until the real probe; the run overwrites it.
-        entry.with(|r| r.size = None);
-        self.inner.tasks.write().insert(0, entry);
+        let filename = rec.filename.clone();
+        tasks.insert(0, TaskEntry::new(rec));
+        drop(tasks);
         self.inner.dirty.store(true, Ordering::Relaxed);
         self.schedule();
         Ok(AddOutcome { id, existed: false, refreshed: false, filename })
@@ -915,6 +996,7 @@ impl Engine {
             }
             if !removed.is_empty() {
                 self.inner.deleted.lock().splice(..0, removed);
+                self.inner.deleted_revision.fetch_add(1, Ordering::Release);
             }
         }
         let writer = self.clone();
@@ -982,6 +1064,7 @@ impl Engine {
         let rec = {
             let mut d = self.inner.deleted.lock();
             let Some(i) = d.iter().position(|x| x.rec.id == id) else { return false };
+            self.inner.deleted_revision.fetch_add(1, Ordering::Release);
             d.remove(i).rec
         };
         let mut rec = rec;
@@ -1039,6 +1122,7 @@ impl Engine {
             let mut d = self.inner.deleted.lock();
             let (gone, keep): (Vec<_>, Vec<_>) = d.drain(..).partition(|x| id.map(|i| i == x.rec.id).unwrap_or(true));
             *d = keep;
+            if !gone.is_empty() { self.inner.deleted_revision.fetch_add(1, Ordering::Release); }
             gone
         };
         for g in gone {
@@ -1123,6 +1207,10 @@ impl Engine {
             }
             v.clone()
         }).collect()
+    }
+
+    pub fn deleted_revision(&self) -> u64 {
+        self.inner.deleted_revision.load(Ordering::Acquire)
     }
 
     pub fn deleted(&self) -> Vec<DeletedRecord> {
