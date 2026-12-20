@@ -224,7 +224,6 @@ struct AnimInner {
     graph_sample: Option<(Uuid, usize, u32, Instant)>,
     last_detail: Option<Uuid>,
     drawer: Option<Transition>,
-    detail_change: Option<Instant>,
     popup_pending: HashSet<Uuid>,
     popup_bound_at: HashMap<Uuid, Instant>,
     needs_frame: bool,
@@ -247,7 +246,6 @@ impl Animator {
             graph_sample: None,
             last_detail: None,
             drawer: None,
-            detail_change: None,
             popup_pending: HashSet::new(),
             popup_bound_at: HashMap::new(),
             needs_frame: false,
@@ -277,7 +275,6 @@ impl Animator {
         if reduced && !inner.reduced {
             inner.page = None;
             inner.drawer = None;
-            inner.detail_change = None;
             inner.nav = NavIndicator::default();
             inner.graph_sample = None;
             inner.springs.clear();
@@ -527,17 +524,14 @@ impl Animator {
 
     // Width follows the drawer curve. Selecting another file updates just the
     // body, without closing the inspector or resizing the list a second time.
-    pub(crate) fn detail_panel(&self, selected: Option<Uuid>) -> Option<(Uuid, f32, f32)> {
+    pub(crate) fn detail_panel(&self, selected: Option<Uuid>) -> Option<(Uuid, f32)> {
         let now = Instant::now();
         let mut inner = self.0.lock();
         if inner.reduced {
             inner.last_detail = selected;
-            return selected.map(|id| (id, 1., 1.));
+            return selected.map(|id| (id, 1.));
         }
         if let Some(id) = selected {
-            if inner.last_detail.is_some_and(|old| old != id) {
-                inner.detail_change = Some(now);
-            }
             inner.last_detail = Some(id);
         }
         let id = inner.last_detail?;
@@ -550,18 +544,10 @@ impl Animator {
         let t = state.sample_with(now, drawer);
         if !open && t <= 0.001 {
             inner.last_detail = None;
-            inner.detail_change = None;
             return None;
         }
-        let change = inner
-            .detail_change
-            .map(|at| enter(now.duration_since(at).as_secs_f32() / 0.15))
-            .unwrap_or(1.);
-        inner.needs_frame |= t != target || change < 1.;
-        if change >= 1. {
-            inner.detail_change = None;
-        }
-        Some((id, t, change))
+        inner.needs_frame |= t != target;
+        Some((id, t))
     }
 
     pub(crate) fn drop_popup(&self, key: Uuid) {

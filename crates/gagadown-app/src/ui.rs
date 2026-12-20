@@ -726,7 +726,7 @@ impl Desktop {
             .text_color(rgb(p.text))
             .child(main);
         if visible == Page::Downloads
-            && let Some((detail_id, detail_t, change)) = self.anim.detail_panel(self.selected)
+            && let Some((detail_id, detail_t)) = self.anim.detail_panel(self.selected)
             && let Some(v) = self.views.iter().find(|v| v.id == detail_id)
         {
             let full_w = self.detail_width.min(
@@ -766,9 +766,7 @@ impl Desktop {
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
-                                    .child(self.detail(v, p, cx)
-                                        .relative().top(px(4. * (1. - change)))
-                                        .opacity(0.55 + 0.45 * change)),
+                                    .child(self.detail(v, p, cx)),
                             )
                             .child(
                                 div()
